@@ -1,0 +1,768 @@
+import type { AudioPlayer, AudioStatus } from 'expo-audio';
+import type { SpeechOptions, Voice } from 'expo-speech';
+import {
+  DEFAULT_GEMINI_TTS_MODEL,
+  type GeminiTtsModelId,
+} from '../config/envCore';
+import type { BaseAccent, TtsEngine } from '../domain/types';
+import { base64ToBytes } from './audioUtils';
+import type { SynthesizeSpeechResult } from './geminiService';
+
+export const ALLOWED_SPEECH_RATES = [0.75, 1.0, 1.15] as const;
+export type SpeechRatePreset = (typeof ALLOWED_SPEECH_RATES)[number];
+
+export const DEFAULT_GEMINI_TTS_VOICE = 'Kore';
+
+export interface GeminiVoiceOption {
+  id: string;
+  label: string;
+  tone: string;
+  descriptionEs: string;
+}
+
+export const GEMINI_TTS_VOICES: readonly GeminiVoiceOption[] = [
+  {
+    id: 'Kore',
+    label: 'Kore',
+    tone: 'Clara y equilibrada',
+    descriptionEs: 'Pronunciación nítida y natural (Recomendada).',
+  },
+  {
+    id: 'Zephyr',
+    label: 'Zephyr',
+    tone: 'Brillante y ágil',
+    descriptionEs: 'Ritmo fresco para conversación diaria.',
+  },
+  {
+    id: 'Puck',
+    label: 'Puck',
+    tone: 'Cercana y animada',
+    descriptionEs: 'Tono amigable y expresivo.',
+  },
+  {
+    id: 'Achird',
+    label: 'Achird',
+    tone: 'Conversacional',
+    descriptionEs: 'Fluida y relajada para charlas largas.',
+  },
+  {
+    id: 'Sulafat',
+    label: 'Sulafat',
+    tone: 'Cálida y paciente',
+    descriptionEs: 'Ideal si estás empezando desde A0-A2.',
+  },
+  {
+    id: 'Charon',
+    label: 'Charon',
+    tone: 'Informativa y pausada',
+    descriptionEs: 'Voz grave, clara para explicaciones.',
+  },
+  {
+    id: 'Aoede',
+    label: 'Aoede',
+    tone: 'Natural y ligera',
+    descriptionEs: 'Entonación americana fluida.',
+  },
+  {
+    id: 'Iapetus',
+    label: 'Iapetus',
+    tone: 'Articulada',
+    descriptionEs: 'Énfasis claro para shadowing y fonética.',
+  },
+] as const;
+
+export interface SpeechModuleLike {
+  speak(text: string, options?: SpeechOptions): void;
+  stop(): Promise<void>;
+  getAvailableVoicesAsync(): Promise<Voice[]>;
+}
+
+export interface AudioPlayerLike {
+  shouldCorrectPitch: boolean;
+  replace(source: string): void;
+  seekTo(seconds: number): Promise<void>;
+  setPlaybackRate(rate: number): void;
+  play(): void;
+  pause(): void;
+  remove(): void;
+  addListener(
+    eventName: 'playbackStatusUpdate',
+    listener: (status: Pick<AudioStatus, 'didJustFinish' | 'error'>) => void
+  ): { remove(): void };
+}
+
+export interface TtsCacheStorageLike {
+  writeWavBase64(fileKey: string, base64Wav: string): Promise<string>;
+  exists(fileUri: string): boolean;
+  deleteFile(fileUri: string): void;
+}
+
+export interface HybridTtsDependencies {
+  getSpeechModule?: () => SpeechModuleLike | null;
+  createAudioPlayer?: (source: string) => AudioPlayerLike | null;
+  setPlaybackAudioMode?: () => Promise<void>;
+  cacheStorage?: TtsCacheStorageLike;
+}
+
+export interface GeminiTtsSynthesizer {
+  synthesizeSpeech(params: {
+    text: string;
+    voiceName?: string;
+    baseAccent?: BaseAccent;
+    modelOverride?: GeminiTtsModelId;
+    styleHint?: string;
+  }): Promise<SynthesizeSpeechResult>;
+}
+
+export interface CachedTtsAudio {
+  cacheKey: string;
+  fileUri: string;
+  text: string;
+  voiceName: string;
+  language: BaseAccent;
+  model: GeminiTtsModelId;
+  durationMs: number;
+}
+
+export interface SpeakEngineInfo {
+  engine: TtsEngine;
+  cached: boolean;
+  voiceUsed: string | null;
+  fallbackReason?: string;
+}
+
+export interface SpeakTutorOptions {
+  rate: number;
+  language: BaseAccent;
+  engine?: TtsEngine;
+  geminiVoice?: string | null;
+  localVoiceId?: string | null;
+  /** Backwards-compatible alias for localVoiceId */
+  voiceId?: string | null;
+  ttsModel?: GeminiTtsModelId;
+  geminiService?: GeminiTtsSynthesizer | null;
+  onStart?: () => void;
+  onDone?: () => void;
+  onError?: (err: Error) => void;
+  onEngineUsed?: (info: SpeakEngineInfo) => void;
+}
+
+const MAX_CACHED_FILES = 3;
+const cachedAudioMap = new Map<string, CachedTtsAudio>();
+let lastCachedKey: string | null = null;
+let activeAudioPlayer: AudioPlayerLike | null = null;
+let activePlaybackSub: { remove(): void } | null = null;
+let overrideDeps: HybridTtsDependencies = {};
+let currentSpeakingState = false;
+const speakingListeners = new Set<(speaking: boolean) => void>();
+
+function notifySpeakingState(next: boolean): void {
+  if (currentSpeakingState === next) return;
+  currentSpeakingState = next;
+  for (const listener of speakingListeners) {
+    try {
+      listener(next);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function isTtsSpeaking(): boolean {
+  return currentSpeakingState;
+}
+
+export function subscribeTtsSpeaking(
+  listener: (isSpeaking: boolean) => void
+): () => void {
+  speakingListeners.add(listener);
+  return () => {
+    speakingListeners.delete(listener);
+  };
+}
+
+function isReactNativeRuntime(): boolean {
+  return (
+    typeof navigator !== 'undefined' && navigator.product === 'ReactNative'
+  );
+}
+
+function defaultGetSpeechModule(): SpeechModuleLike | null {
+  if (!isReactNativeRuntime()) {
+    return null;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-speech') as SpeechModuleLike;
+  } catch {
+    return null;
+  }
+}
+
+function getExpoAudioModule(): typeof import('expo-audio') | null {
+  if (!isReactNativeRuntime()) {
+    return null;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-audio') as typeof import('expo-audio');
+  } catch {
+    return null;
+  }
+}
+
+function getExpoFileSystemModule(): typeof import('expo-file-system') | null {
+  if (!isReactNativeRuntime()) {
+    return null;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-file-system') as typeof import('expo-file-system');
+  } catch {
+    return null;
+  }
+}
+
+function defaultCreateAudioPlayer(source: string): AudioPlayerLike | null {
+  const audioMod = getExpoAudioModule();
+  if (!audioMod) return null;
+  const player: AudioPlayer = audioMod.createAudioPlayer(source, {
+    updateInterval: 200,
+  });
+  return player as unknown as AudioPlayerLike;
+}
+
+async function defaultSetPlaybackAudioMode(): Promise<void> {
+  const audioMod = getExpoAudioModule();
+  if (!audioMod) return;
+  await audioMod.setAudioModeAsync({
+    allowsRecording: false,
+    playsInSilentMode: true,
+    interruptionMode: 'duckOthers',
+  });
+}
+
+function defaultCacheStorage(): TtsCacheStorageLike {
+  return {
+    async writeWavBase64(fileKey: string, base64Wav: string): Promise<string> {
+      const fsMod = getExpoFileSystemModule();
+      if (!fsMod) {
+        throw new Error('expo-file-system no disponible fuera de React Native.');
+      }
+      const safeName = `tts_${fileKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.wav`;
+      const target = new fsMod.File(fsMod.Paths.cache, safeName);
+      if (target.exists) {
+        target.delete();
+      }
+      target.create({ overwrite: true, intermediates: true });
+      await target.write(base64ToBytes(base64Wav));
+      return target.uri;
+    },
+    exists(fileUri: string): boolean {
+      const fsMod = getExpoFileSystemModule();
+      if (!fsMod) return false;
+      try {
+        return new fsMod.File(fileUri).exists;
+      } catch {
+        return false;
+      }
+    },
+    deleteFile(fileUri: string): void {
+      const fsMod = getExpoFileSystemModule();
+      if (!fsMod) return;
+      try {
+        const f = new fsMod.File(fileUri);
+        if (f.exists) {
+          f.delete();
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+    },
+  };
+}
+
+function getSpeechModule(): SpeechModuleLike | null {
+  return overrideDeps.getSpeechModule
+    ? overrideDeps.getSpeechModule()
+    : defaultGetSpeechModule();
+}
+
+function getCacheStorage(): TtsCacheStorageLike {
+  return overrideDeps.cacheStorage ?? defaultCacheStorage();
+}
+
+export function configureTtsDependencies(deps: HybridTtsDependencies): void {
+  overrideDeps = deps;
+}
+
+export function resetTtsDependencies(): void {
+  overrideDeps = {};
+}
+
+export function clampSpeechRate(rate: number): number {
+  return Math.min(1.15, Math.max(0.75, Number(rate.toFixed(2))));
+}
+
+function normalizeLocaleTag(locale: string): string {
+  return locale.replace('_', '-').toLowerCase().trim();
+}
+
+function scoreLocalVoice(voice: Voice, preferredLangNorm: string): number {
+  const langNorm = normalizeLocaleTag(voice.language);
+  if (!langNorm.startsWith('en')) {
+    return -1000;
+  }
+
+  let score = 0;
+  if (langNorm === preferredLangNorm) {
+    score += 120;
+  } else if (langNorm.startsWith('en-us')) {
+    score += 60;
+  } else if (langNorm.startsWith('en-gb')) {
+    score += 40;
+  } else {
+    score += 20;
+  }
+
+  if (String(voice.quality).toLowerCase() === 'enhanced') {
+    score += 60;
+  }
+
+  const hay = `${voice.identifier} ${voice.name}`.toLowerCase();
+  if (hay.includes('-local') || hay.includes('local')) {
+    score += 18;
+  }
+  if (
+    hay.includes('en-us-x-') ||
+    hay.includes('neural') ||
+    hay.includes('natural') ||
+    hay.includes('wavenet') ||
+    hay.includes('studio')
+  ) {
+    score += 25;
+  }
+  if (hay.includes('network')) {
+    score -= 8;
+  }
+
+  return score;
+}
+
+export function selectBestLocalEnglishVoice(
+  voices: readonly Voice[],
+  preferredLanguage: BaseAccent = 'en-US',
+  explicitVoiceId?: string | null
+): Voice | null {
+  if (explicitVoiceId) {
+    const exact = voices.find((v) => v.identifier === explicitVoiceId);
+    if (exact) {
+      return exact;
+    }
+  }
+
+  const preferredNorm = normalizeLocaleTag(preferredLanguage);
+  const candidates = voices
+    .filter((v) => normalizeLocaleTag(v.language).startsWith('en'))
+    .map((voice) => ({
+      voice,
+      score: scoreLocalVoice(voice, preferredNorm),
+    }))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.voice.identifier.localeCompare(b.voice.identifier);
+    });
+
+  return candidates[0]?.voice ?? null;
+}
+
+export async function listLocalEnglishVoices(
+  preferredLanguage: BaseAccent = 'en-US'
+): Promise<Voice[]> {
+  const speech = getSpeechModule();
+  if (!speech) return [];
+  try {
+    const voices = await speech.getAvailableVoicesAsync();
+    const preferredNorm = normalizeLocaleTag(preferredLanguage);
+    return voices
+      .filter((v) => normalizeLocaleTag(v.language).startsWith('en'))
+      .sort((a, b) => {
+        const diff =
+          scoreLocalVoice(b, preferredNorm) - scoreLocalVoice(a, preferredNorm);
+        return diff !== 0 ? diff : a.identifier.localeCompare(b.identifier);
+      });
+  } catch {
+    return [];
+  }
+}
+
+export async function listEnglishVoices(): Promise<Voice[]> {
+  return listLocalEnglishVoices('en-US');
+}
+
+function buildCacheKey(params: {
+  model: GeminiTtsModelId;
+  voiceName: string;
+  language: BaseAccent;
+  text: string;
+}): string {
+  return `${params.model}::${params.voiceName}::${params.language}::${params.text}`;
+}
+
+function makeShortFileKey(cacheKey: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < cacheKey.length; i += 1) {
+    hash ^= cacheKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `k_${(hash >>> 0).toString(36)}_${cacheKey.length}`;
+}
+
+function storeCachedEntry(entry: CachedTtsAudio): void {
+  const storage = getCacheStorage();
+  if (cachedAudioMap.has(entry.cacheKey)) {
+    cachedAudioMap.delete(entry.cacheKey);
+  }
+  cachedAudioMap.set(entry.cacheKey, entry);
+  lastCachedKey = entry.cacheKey;
+
+  while (cachedAudioMap.size > MAX_CACHED_FILES) {
+    const oldestKey = cachedAudioMap.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = cachedAudioMap.get(oldestKey);
+    cachedAudioMap.delete(oldestKey);
+    if (evicted && evicted.fileUri !== entry.fileUri) {
+      storage.deleteFile(evicted.fileUri);
+    }
+  }
+}
+
+export function getLastCachedTutorAudio(): CachedTtsAudio | null {
+  if (!lastCachedKey) return null;
+  const entry = cachedAudioMap.get(lastCachedKey);
+  if (!entry) return null;
+  if (!getCacheStorage().exists(entry.fileUri)) {
+    cachedAudioMap.delete(lastCachedKey);
+    lastCachedKey = null;
+    return null;
+  }
+  return entry;
+}
+
+export function clearTtsAudioCache(): void {
+  const storage = getCacheStorage();
+  for (const entry of cachedAudioMap.values()) {
+    storage.deleteFile(entry.fileUri);
+  }
+  cachedAudioMap.clear();
+  lastCachedKey = null;
+}
+
+function releaseActivePlayer(): void {
+  if (activePlaybackSub) {
+    try {
+      activePlaybackSub.remove();
+    } catch {
+      // Ignore cleanup errors
+    }
+    activePlaybackSub = null;
+  }
+  if (activeAudioPlayer) {
+    try {
+      activeAudioPlayer.pause();
+      activeAudioPlayer.remove();
+    } catch {
+      // Ignore release errors
+    }
+    activeAudioPlayer = null;
+  }
+  notifySpeakingState(false);
+}
+
+export async function stopTutorSpeech(): Promise<void> {
+  releaseActivePlayer();
+  notifySpeakingState(false);
+  const speech = getSpeechModule();
+  if (!speech) return;
+  try {
+    await speech.stop();
+  } catch {
+    // Ignore stop errors when engine is idle
+  }
+}
+
+async function playLocalWavFile(
+  fileUri: string,
+  rate: number,
+  callbacks: {
+    onStart?: () => void;
+    onDone?: () => void;
+    onError?: (err: Error) => void;
+  }
+): Promise<boolean> {
+  const setMode =
+    overrideDeps.setPlaybackAudioMode ?? defaultSetPlaybackAudioMode;
+  const makePlayer =
+    overrideDeps.createAudioPlayer ?? defaultCreateAudioPlayer;
+
+  await setMode();
+  releaseActivePlayer();
+
+  const player = makePlayer(fileUri);
+  if (!player) {
+    return false;
+  }
+
+  activeAudioPlayer = player;
+  activePlaybackSub = player.addListener('playbackStatusUpdate', (status) => {
+    if (status.error) {
+      notifySpeakingState(false);
+      callbacks.onError?.(new Error(status.error));
+      return;
+    }
+    if (status.didJustFinish) {
+      notifySpeakingState(false);
+      callbacks.onDone?.();
+    }
+  });
+
+  player.shouldCorrectPitch = true;
+  await player.seekTo(0);
+  player.setPlaybackRate(clampSpeechRate(rate));
+  notifySpeakingState(true);
+  callbacks.onStart?.();
+  player.play();
+  return true;
+}
+
+async function speakViaLocalSpeech(
+  cleanedText: string,
+  options: {
+    rate: number;
+    language: BaseAccent;
+    localVoiceId?: string | null;
+    onStart?: () => void;
+    onDone?: () => void;
+    onError?: (err: Error) => void;
+  }
+): Promise<string | null> {
+  const speech = getSpeechModule();
+  if (!speech) {
+    notifySpeakingState(false);
+    return null;
+  }
+
+  let selectedVoice: Voice | null = null;
+  try {
+    const available = await speech.getAvailableVoicesAsync();
+    selectedVoice = selectBestLocalEnglishVoice(
+      available,
+      options.language,
+      options.localVoiceId
+    );
+  } catch {
+    selectedVoice = null;
+  }
+
+  const chosenVoiceId = selectedVoice?.identifier ?? options.localVoiceId ?? null;
+  const speechOpts: SpeechOptions = {
+    language: selectedVoice?.language ?? options.language,
+    rate: clampSpeechRate(options.rate),
+    pitch: 1.0,
+    ...(chosenVoiceId ? { voice: chosenVoiceId } : {}),
+    onStart: () => {
+      notifySpeakingState(true);
+      options.onStart?.();
+    },
+    onDone: () => {
+      notifySpeakingState(false);
+      options.onDone?.();
+    },
+    onStopped: () => {
+      notifySpeakingState(false);
+      options.onDone?.();
+    },
+    onError: (err) => {
+      notifySpeakingState(false);
+      options.onError?.(err);
+    },
+  };
+
+  speech.speak(cleanedText, speechOpts);
+  return chosenVoiceId;
+}
+
+export async function speakTutorText(
+  text: string,
+  options: SpeakTutorOptions
+): Promise<SpeakEngineInfo> {
+  const cleaned = text.trim();
+  if (!cleaned) {
+    return {
+      engine: 'local_speech',
+      cached: false,
+      voiceUsed: null,
+    };
+  }
+
+  await stopTutorSpeech();
+
+  const requestedEngine: TtsEngine =
+    options.engine ?? (options.geminiService ? 'gemini_tts' : 'local_speech');
+  const ttsModel: GeminiTtsModelId =
+    options.ttsModel ?? DEFAULT_GEMINI_TTS_MODEL;
+  const geminiVoice = options.geminiVoice?.trim() || DEFAULT_GEMINI_TTS_VOICE;
+  const explicitLocalVoiceId = options.localVoiceId ?? options.voiceId ?? null;
+
+  if (requestedEngine === 'gemini_tts' && options.geminiService) {
+    const cacheKey = buildCacheKey({
+      model: ttsModel,
+      voiceName: geminiVoice,
+      language: options.language,
+      text: cleaned,
+    });
+    const storage = getCacheStorage();
+    const existing = cachedAudioMap.get(cacheKey);
+
+    try {
+      if (existing && storage.exists(existing.fileUri)) {
+        lastCachedKey = existing.cacheKey;
+        const played = await playLocalWavFile(existing.fileUri, options.rate, {
+          onStart: options.onStart,
+          onDone: options.onDone,
+          onError: options.onError,
+        });
+        if (played) {
+          const info: SpeakEngineInfo = {
+            engine: 'gemini_tts',
+            cached: true,
+            voiceUsed: geminiVoice,
+          };
+          options.onEngineUsed?.(info);
+          return info;
+        }
+      }
+
+      const synth = await options.geminiService.synthesizeSpeech({
+        text: cleaned,
+        voiceName: geminiVoice,
+        baseAccent: options.language,
+        modelOverride: ttsModel,
+      });
+
+      const fileUri = await storage.writeWavBase64(
+        makeShortFileKey(cacheKey),
+        synth.audioBase64
+      );
+
+      storeCachedEntry({
+        cacheKey,
+        fileUri,
+        text: cleaned,
+        voiceName: geminiVoice,
+        language: options.language,
+        model: synth.model,
+        durationMs: synth.audioDurationMs,
+      });
+
+      const played = await playLocalWavFile(fileUri, options.rate, {
+        onStart: options.onStart,
+        onDone: options.onDone,
+        onError: options.onError,
+      });
+      if (played) {
+        const info: SpeakEngineInfo = {
+          engine: 'gemini_tts',
+          cached: false,
+          voiceUsed: geminiVoice,
+        };
+        options.onEngineUsed?.(info);
+        return info;
+      }
+      throw new Error('Reproductor expo-audio no disponible.');
+    } catch (err) {
+      const reason =
+        err instanceof Error ? err.message : 'Fallo en Gemini TTS';
+      const fallbackVoiceId = await speakViaLocalSpeech(cleaned, {
+        rate: options.rate,
+        language: options.language,
+        localVoiceId: explicitLocalVoiceId,
+        onStart: options.onStart,
+        onDone: options.onDone,
+        onError: options.onError,
+      });
+      const info: SpeakEngineInfo = {
+        engine: 'local_speech',
+        cached: false,
+        voiceUsed: fallbackVoiceId,
+        fallbackReason: reason,
+      };
+      options.onEngineUsed?.(info);
+      return info;
+    }
+  }
+
+  const localVoiceUsed = await speakViaLocalSpeech(cleaned, {
+    rate: options.rate,
+    language: options.language,
+    localVoiceId: explicitLocalVoiceId,
+    onStart: options.onStart,
+    onDone: options.onDone,
+    onError: options.onError,
+  });
+
+  const info: SpeakEngineInfo = {
+    engine: 'local_speech',
+    cached: false,
+    voiceUsed: localVoiceUsed,
+  };
+  options.onEngineUsed?.(info);
+  return info;
+}
+
+export async function replayLastTutorAudio(
+  rate: number,
+  fallback?: Omit<SpeakTutorOptions, 'rate'> & { text?: string }
+): Promise<SpeakEngineInfo> {
+  const cached = getLastCachedTutorAudio();
+  const canReuseCache =
+    Boolean(cached) &&
+    fallback?.engine !== 'local_speech' &&
+    (!fallback?.geminiVoice || cached?.voiceName === fallback.geminiVoice) &&
+    (!fallback?.language || cached?.language === fallback.language);
+
+  if (cached && canReuseCache) {
+    await stopTutorSpeech();
+    try {
+      const played = await playLocalWavFile(cached.fileUri, rate, {
+        onStart: fallback?.onStart,
+        onDone: fallback?.onDone,
+        onError: fallback?.onError,
+      });
+      if (played) {
+        const info: SpeakEngineInfo = {
+          engine: 'gemini_tts',
+          cached: true,
+          voiceUsed: cached.voiceName,
+        };
+        fallback?.onEngineUsed?.(info);
+        return info;
+      }
+    } catch {
+      // Fall through to full speakTutorText if cached file playback fails
+    }
+  }
+
+  if (fallback?.text) {
+    return speakTutorText(fallback.text, {
+      ...fallback,
+      rate,
+    });
+  }
+
+  return {
+    engine: 'local_speech',
+    cached: false,
+    voiceUsed: null,
+  };
+}
