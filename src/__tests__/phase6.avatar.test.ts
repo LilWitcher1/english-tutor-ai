@@ -102,7 +102,7 @@ describe('Phase 6 — Expressive 2D Avatar, Tutor Emotions/Humor, Migration V5 &
     await db.runAsync("UPDATE user_profile SET xp = 510 WHERE id = 1");
 
     await applyMigrations(db);
-    assert.equal(SCHEMA_VERSION, 5);
+    assert.ok(SCHEMA_VERSION >= 5);
 
     const upgraded = await getProfile(db);
     assert.equal(upgraded.xp, 510);

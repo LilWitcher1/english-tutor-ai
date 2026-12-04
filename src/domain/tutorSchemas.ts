@@ -39,6 +39,8 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
     'session_chunks',
     'chunks_used_correctly',
     'roleplay_mission',
+    'vocab_highlights',
+    'word_corrections',
     'drill_turn_passed',
     'tutor_emotion',
     'unit_progress_delta',
@@ -55,7 +57,7 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
     tutor_reply_es_hint: {
       type: Type.STRING,
       description:
-        'Concise Spanish translation or comprehension hint for tutor_reply_en.',
+        'Complete, faithful, natural Spanish translation of EVERY sentence in tutor_reply_en. Never summarize, shorten, or omit any part of tutor_reply_en.',
     },
     transcription_user: {
       type: Type.STRING,
@@ -206,6 +208,38 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
         },
       },
     },
+    vocab_highlights: {
+      type: Type.ARRAY,
+      nullable: true,
+      description:
+        'Up to 6 key English words or multi-word expressions from the active unit appearing verbatim in tutor_reply_en, with Spanish translation.',
+      items: {
+        type: Type.OBJECT,
+        required: ['phrase', 'translation_es'],
+        propertyOrdering: ['phrase', 'translation_es', 'note_es'],
+        properties: {
+          phrase: { type: Type.STRING },
+          translation_es: { type: Type.STRING },
+          note_es: { type: Type.STRING, nullable: true },
+        },
+      },
+    },
+    word_corrections: {
+      type: Type.ARRAY,
+      nullable: true,
+      description:
+        'Up to 5 exact erroneous word(s)/short phrases copied verbatim from transcription_user, with how they should be said naturally and a concise reason in Spanish.',
+      items: {
+        type: Type.OBJECT,
+        required: ['wrong', 'right', 'explanation_es'],
+        propertyOrdering: ['wrong', 'right', 'explanation_es'],
+        properties: {
+          wrong: { type: Type.STRING },
+          right: { type: Type.STRING },
+          explanation_es: { type: Type.STRING },
+        },
+      },
+    },
     drill_turn_passed: {
       type: Type.BOOLEAN,
       nullable: true,
@@ -270,6 +304,18 @@ export const TutorCorrectionZodSchema = z.object({
   category: z.enum(['pronunciation', 'grammar', 'vocabulary']),
 });
 
+export const VocabHighlightZodSchema = z.object({
+  phrase: z.string().min(1),
+  translation_es: z.string().min(1),
+  note_es: optionalNullableString,
+});
+
+export const WordCorrectionZodSchema = z.object({
+  wrong: z.string().min(1),
+  right: z.string().min(1),
+  explanation_es: z.string(),
+});
+
 export const TutorTurnResponseZodSchema = z.object({
   tutor_reply_en: z.string().min(1),
   tutor_reply_es_hint: z.string(),
@@ -296,6 +342,16 @@ export const TutorTurnResponseZodSchema = z.object({
     )
     .optional(),
   roleplay_mission: RoleplayMissionZodSchema.nullish().optional(),
+  vocab_highlights: z
+    .array(VocabHighlightZodSchema)
+    .nullish()
+    .transform((items) => (items ? items.slice(0, 6) : undefined))
+    .optional(),
+  word_corrections: z
+    .array(WordCorrectionZodSchema)
+    .nullish()
+    .transform((items) => (items ? items.slice(0, 5) : undefined))
+    .optional(),
   drill_turn_passed: z.boolean().nullish().optional(),
   tutor_emotion: z
     .enum(TUTOR_EMOTIONS)
@@ -585,3 +641,343 @@ export const HealthCheckResponseZodSchema = z.object({
 });
 
 export type HealthCheckResponse = z.infer<typeof HealthCheckResponseZodSchema>;
+
+export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  required: [
+    'bot_reply_en',
+    'bot_reply_es_hint',
+    'transcription_user',
+    'character_mood',
+    'has_errors',
+    'word_corrections',
+    'corrections',
+    'vocab_highlights',
+    'mission_progress',
+    'mission_completed',
+  ],
+  propertyOrdering: [
+    'bot_reply_en',
+    'bot_reply_es_hint',
+    'transcription_user',
+    'character_mood',
+    'has_errors',
+    'word_corrections',
+    'corrections',
+    'vocab_highlights',
+    'mission_progress',
+    'mission_completed',
+    'completion_feedback_es',
+  ],
+  properties: {
+    bot_reply_en: {
+      type: Type.STRING,
+      description:
+        'Relaxed, witty, in-character English reply matching the persona and humor style (2-4 natural spoken sentences).',
+    },
+    bot_reply_es_hint: {
+      type: Type.STRING,
+      description:
+        'Complete, natural Spanish translation of EVERY sentence in bot_reply_en.',
+    },
+    transcription_user: {
+      type: Type.STRING,
+      description: 'Exact verbatim transcript of what the learner said.',
+    },
+    character_mood: {
+      type: Type.STRING,
+      format: 'enum',
+      enum: [...TUTOR_EMOTIONS],
+    },
+    has_errors: { type: Type.BOOLEAN },
+    word_corrections: {
+      type: Type.ARRAY,
+      description:
+        'Up to 5 exact erroneous words or short substrings from transcription_user with corrected replacement and concise Spanish explanation.',
+      items: {
+        type: Type.OBJECT,
+        required: ['wrong', 'right', 'explanation_es'],
+        propertyOrdering: ['wrong', 'right', 'explanation_es'],
+        properties: {
+          wrong: { type: Type.STRING },
+          right: { type: Type.STRING },
+          explanation_es: { type: Type.STRING },
+        },
+      },
+    },
+    corrections: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: [
+          'original',
+          'corrected',
+          'native_way',
+          'explanation_es',
+          'category',
+        ],
+        propertyOrdering: [
+          'original',
+          'corrected',
+          'native_way',
+          'explanation_es',
+          'category',
+        ],
+        properties: {
+          original: { type: Type.STRING },
+          corrected: { type: Type.STRING },
+          native_way: { type: Type.STRING },
+          explanation_es: { type: Type.STRING },
+          category: {
+            type: Type.STRING,
+            format: 'enum',
+            enum: ['pronunciation', 'grammar', 'vocabulary'],
+          },
+        },
+      },
+    },
+    vocab_highlights: {
+      type: Type.ARRAY,
+      description:
+        'Up to 6 key English words/expressions appearing verbatim inside bot_reply_en with natural Spanish translation.',
+      items: {
+        type: Type.OBJECT,
+        required: ['phrase', 'translation_es'],
+        propertyOrdering: ['phrase', 'translation_es', 'note_es'],
+        properties: {
+          phrase: { type: Type.STRING },
+          translation_es: { type: Type.STRING },
+          note_es: { type: Type.STRING, nullable: true },
+        },
+      },
+    },
+    mission_progress: {
+      type: Type.INTEGER,
+      description: 'Percentage progress toward completing the roleplay mission (0..100).',
+    },
+    mission_completed: {
+      type: Type.BOOLEAN,
+      description: 'True when the user goal is reasonably accomplished or at final turn.',
+    },
+    completion_feedback_es: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Friendly wrap-up celebration and feedback in Spanish when mission_completed is true.',
+    },
+  },
+};
+
+export const RoleplayTurnResponseZodSchema = z.object({
+  bot_reply_en: z.string().min(1),
+  bot_reply_es_hint: z.string(),
+  transcription_user: z.string(),
+  character_mood: z
+    .enum(TUTOR_EMOTIONS)
+    .nullish()
+    .transform((v) => v ?? 'happy'),
+  has_errors: z.boolean(),
+  word_corrections: z
+    .array(WordCorrectionZodSchema)
+    .transform((items) => items.slice(0, 5)),
+  corrections: z
+    .array(TutorCorrectionZodSchema)
+    .transform((items) => items.slice(0, 2)),
+  vocab_highlights: z
+    .array(VocabHighlightZodSchema)
+    .transform((items) => items.slice(0, 6)),
+  mission_progress: z
+    .number()
+    .transform((n) => Math.max(0, Math.min(100, Math.round(n)))),
+  mission_completed: z.boolean(),
+  completion_feedback_es: optionalNullableString,
+});
+
+export type RoleplayTurnResponse = z.infer<typeof RoleplayTurnResponseZodSchema>;
+
+export const EXPLAIN_ANSWER_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  required: [
+    'verdict_badge',
+    'summary_es',
+    'natural_version_en',
+    'breakdown',
+    'tip_es',
+  ],
+  propertyOrdering: [
+    'verdict_badge',
+    'summary_es',
+    'natural_version_en',
+    'breakdown',
+    'tip_es',
+  ],
+  properties: {
+    verdict_badge: {
+      type: Type.STRING,
+      format: 'enum',
+      enum: ['natural', 'almost', 'needs_fix'],
+    },
+    summary_es: {
+      type: Type.STRING,
+      description:
+        'Clear, friendly explanation in Spanish of why the user answer worked well or what felt unnatural/wrong.',
+    },
+    natural_version_en: {
+      type: Type.STRING,
+      description:
+        'How a relaxed native speaker would say the exact same idea naturally.',
+    },
+    breakdown: {
+      type: Type.ARRAY,
+      description: 'Up to 4 phrase-by-phrase comparisons showing better phrasing.',
+      items: {
+        type: Type.OBJECT,
+        required: ['phrase', 'better_way', 'reason_es'],
+        propertyOrdering: ['phrase', 'better_way', 'reason_es'],
+        properties: {
+          phrase: { type: Type.STRING },
+          better_way: { type: Type.STRING },
+          reason_es: { type: Type.STRING },
+        },
+      },
+    },
+    tip_es: {
+      type: Type.STRING,
+      description: 'One practical takeaway rule in Spanish to remember next time.',
+    },
+  },
+};
+
+export const ExplainAnswerZodSchema = z.object({
+  verdict_badge: z.enum(['natural', 'almost', 'needs_fix']),
+  summary_es: z.string().min(1),
+  natural_version_en: z.string().min(1),
+  breakdown: z
+    .array(
+      z.object({
+        phrase: z.string().min(1),
+        better_way: z.string().min(1),
+        reason_es: z.string().min(1),
+      })
+    )
+    .transform((items) => items.slice(0, 4)),
+  tip_es: z.string().min(1),
+});
+
+export type ExplainAnswerResponse = z.infer<typeof ExplainAnswerZodSchema>;
+
+export const STORY_REFLECTION_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  required: [
+    'transcription_user',
+    'reply_en',
+    'reply_es',
+    'word_corrections',
+    'corrections',
+    'vocab_highlights',
+  ],
+  propertyOrdering: [
+    'transcription_user',
+    'reply_en',
+    'reply_es',
+    'word_corrections',
+    'corrections',
+    'vocab_highlights',
+  ],
+  properties: {
+    transcription_user: {
+      type: Type.STRING,
+      description:
+        'Exact transcription if the user sent audio, or empty string if text was provided.',
+    },
+    reply_en: {
+      type: Type.STRING,
+      description:
+        'Warm, witty 2-3 sentence reaction in natural English commenting on what the learner said about the story.',
+    },
+    reply_es: {
+      type: Type.STRING,
+      description: 'Complete faithful Spanish translation of reply_en.',
+    },
+    word_corrections: {
+      type: Type.ARRAY,
+      description:
+        'Up to 4 exact erroneous substrings copied verbatim from transcription_user, with natural fix and brief Spanish reason.',
+      items: {
+        type: Type.OBJECT,
+        required: ['wrong', 'right', 'explanation_es'],
+        propertyOrdering: ['wrong', 'right', 'explanation_es'],
+        properties: {
+          wrong: { type: Type.STRING },
+          right: { type: Type.STRING },
+          explanation_es: { type: Type.STRING },
+        },
+      },
+    },
+    corrections: {
+      type: Type.ARRAY,
+      description: 'Up to 2 helpful corrections if needed.',
+      items: {
+        type: Type.OBJECT,
+        required: [
+          'original',
+          'corrected',
+          'native_way',
+          'explanation_es',
+          'category',
+        ],
+        propertyOrdering: [
+          'original',
+          'corrected',
+          'native_way',
+          'explanation_es',
+          'category',
+        ],
+        properties: {
+          original: { type: Type.STRING },
+          corrected: { type: Type.STRING },
+          native_way: { type: Type.STRING },
+          explanation_es: { type: Type.STRING },
+          category: {
+            type: Type.STRING,
+            format: 'enum',
+            enum: ['pronunciation', 'grammar', 'vocabulary'],
+          },
+        },
+      },
+    },
+    vocab_highlights: {
+      type: Type.ARRAY,
+      description:
+        'Up to 4 useful words or expressions appearing verbatim in reply_en with Spanish translations.',
+      items: {
+        type: Type.OBJECT,
+        required: ['phrase', 'translation_es'],
+        propertyOrdering: ['phrase', 'translation_es', 'note_es'],
+        properties: {
+          phrase: { type: Type.STRING },
+          translation_es: { type: Type.STRING },
+          note_es: { type: Type.STRING, nullable: true },
+        },
+      },
+    },
+  },
+};
+
+export const StoryReflectionResponseZodSchema = z.object({
+  transcription_user: z.string(),
+  reply_en: z.string().min(1),
+  reply_es: z.string(),
+  word_corrections: z
+    .array(WordCorrectionZodSchema)
+    .transform((items) => items.slice(0, 4)),
+  corrections: z
+    .array(TutorCorrectionZodSchema)
+    .transform((items) => items.slice(0, 2)),
+  vocab_highlights: z
+    .array(VocabHighlightZodSchema)
+    .transform((items) => items.slice(0, 4)),
+});
+
+export type StoryReflectionResponse = z.infer<
+  typeof StoryReflectionResponseZodSchema
+>;

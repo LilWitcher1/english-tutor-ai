@@ -1,6 +1,6 @@
 import type { SqlDatabase } from './types';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 10;
 
 export const INIT_PRAGMAS_SQL = `
 PRAGMA journal_mode = WAL;
@@ -315,7 +315,7 @@ export async function applyMigrations(db: SqlDatabase): Promise<void> {
 
       if (!hasTtsEngine) {
         await db.execAsync(
-          "ALTER TABLE user_profile ADD COLUMN tts_engine TEXT NOT NULL DEFAULT 'gemini_tts' CHECK (tts_engine IN ('gemini_tts', 'local_speech'));"
+          "ALTER TABLE user_profile ADD COLUMN tts_engine TEXT NOT NULL DEFAULT 'local_speech' CHECK (tts_engine IN ('gemini_tts', 'local_speech'));"
         );
       }
       if (!hasGeminiVoice) {
@@ -364,6 +364,136 @@ export async function applyMigrations(db: SqlDatabase): Promise<void> {
       await db.runAsync(
         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
         [5, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 6) {
+    await db.withTransactionAsync(async () => {
+      const profileColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(user_profile)'
+      );
+      const hasApiKeyMode = profileColumns.some(
+        (col) => col.name === 'api_key_mode'
+      );
+      const hasAllowPaidTts = profileColumns.some(
+        (col) => col.name === 'allow_paid_tts'
+      );
+
+      if (!hasApiKeyMode) {
+        await db.execAsync(
+          "ALTER TABLE user_profile ADD COLUMN api_key_mode TEXT NOT NULL DEFAULT 'free_first' CHECK (api_key_mode IN ('free_first', 'paid_only', 'free_only'));"
+        );
+      }
+      if (!hasAllowPaidTts) {
+        await db.execAsync(
+          'ALTER TABLE user_profile ADD COLUMN allow_paid_tts INTEGER NOT NULL DEFAULT 0 CHECK (allow_paid_tts IN (0, 1));'
+        );
+      }
+
+      // Switch existing installs to instant 0 EUR local Android/BookFusion TTS by default
+      await db.runAsync(
+        "UPDATE user_profile SET tts_engine = 'local_speech' WHERE id = 1"
+      );
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [6, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 7) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS chat_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          day_key TEXT NOT NULL,
+          session_uid TEXT NOT NULL,
+          unit_id TEXT REFERENCES curriculum_units(id),
+          role TEXT NOT NULL CHECK (role IN ('user', 'tutor')),
+          text_en TEXT NOT NULL,
+          text_es_hint TEXT,
+          corrections_json TEXT,
+          pronunciation_tip TEXT,
+          uk_difference TEXT,
+          connected_speech_tip TEXT,
+          turn_8_mini_summary TEXT,
+          session_chunks_json TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_history_day_created
+          ON chat_history (day_key DESC, id ASC);
+      `);
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [7, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 8) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS roleplay_sessions (
+          scenario_id TEXT PRIMARY KEY,
+          messages_json TEXT NOT NULL,
+          turn_number INTEGER NOT NULL DEFAULT 1 CHECK (turn_number >= 1),
+          progress_pct INTEGER NOT NULL DEFAULT 0 CHECK (progress_pct >= 0 AND progress_pct <= 100),
+          completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+          completed_feedback TEXT,
+          xp_awarded_total INTEGER NOT NULL DEFAULT 0 CHECK (xp_awarded_total >= 0),
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [8, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 9) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS story_progress (
+          story_id TEXT PRIMARY KEY,
+          current_step INTEGER NOT NULL DEFAULT 0 CHECK (current_step >= 0),
+          completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+          correct_answers INTEGER NOT NULL DEFAULT 0 CHECK (correct_answers >= 0),
+          total_questions INTEGER NOT NULL DEFAULT 0 CHECK (total_questions >= 0),
+          xp_awarded INTEGER NOT NULL DEFAULT 0 CHECK (xp_awarded >= 0),
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [9, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 10) {
+    await db.withTransactionAsync(async () => {
+      const profileColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(user_profile)'
+      );
+      const hasAppTheme = profileColumns.some(
+        (col) => col.name === 'app_theme'
+      );
+
+      if (!hasAppTheme) {
+        await db.execAsync(
+          "ALTER TABLE user_profile ADD COLUMN app_theme TEXT NOT NULL DEFAULT 'oscuro' CHECK (app_theme IN ('oscuro', 'claro', 'claro_calido', 'azul', 'classic_old'));"
+        );
+      }
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [10, nowIso]
       );
     });
   }

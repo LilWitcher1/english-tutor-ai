@@ -1,6 +1,10 @@
 import { StyleSheet, Text, View } from 'react-native';
 import type { MonthlyUsageSummary } from '../db/repositories/usageRepo';
-import { COLORS } from '../theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../theme/colors';
 
 interface BudgetGaugeProps {
   monthlyUsage: MonthlyUsageSummary | null;
@@ -8,6 +12,8 @@ interface BudgetGaugeProps {
 }
 
 export function BudgetGauge({ monthlyUsage, budgetEur }: BudgetGaugeProps) {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const safeBudget = Math.max(0.01, budgetEur);
   const spentEur = monthlyUsage?.estimatedCostEur ?? 0;
   const ratio = spentEur / safeBudget;
@@ -15,10 +21,10 @@ export function BudgetGauge({ monthlyUsage, budgetEur }: BudgetGaugeProps) {
 
   const barColor =
     ratio >= 0.8
-      ? COLORS.danger
+      ? colors.danger
       : ratio >= 0.6
-        ? COLORS.warning
-        : COLORS.success;
+        ? colors.warning
+        : colors.success;
 
   const alertText =
     ratio >= 0.95
@@ -84,89 +90,90 @@ export function BudgetGauge({ monthlyUsage, budgetEur }: BudgetGaugeProps) {
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    gap: 10,
-  },
-  headerRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  title: {
-    color: COLORS.textPrimary,
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  pctText: {
-    fontSize: 14,
-    fontWeight: '800',
-    fontFamily: 'monospace',
-  },
-  amountText: {
-    fontSize: 20,
-    fontWeight: '800',
-    fontFamily: 'monospace',
-  },
-  track: {
-    height: 10,
-    borderRadius: 999,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: '100%',
-    borderRadius: 999,
-  },
-  alertText: {
-    color: COLORS.danger,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  splitRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  statPill: {
-    flex: 1,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
-    alignItems: 'center',
-  },
-  statValueFree: {
-    color: COLORS.success,
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  statValuePaid: {
-    color: COLORS.warning,
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  statLabel: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  breakdownBox: {
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    padding: 10,
-    gap: 4,
-  },
-  breakdownText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  tokensText: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontFamily: 'monospace',
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    container: {
+      gap: 10,
+    },
+    headerRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+    },
+    title: {
+      color: colors.textPrimary,
+      fontSize: 16,
+      fontWeight: '700',
+    },
+    pctText: {
+      fontSize: 14,
+      fontWeight: '800',
+      fontFamily: 'monospace',
+    },
+    amountText: {
+      fontSize: 20,
+      fontWeight: '800',
+      fontFamily: 'monospace',
+    },
+    track: {
+      height: 10,
+      borderRadius: 999,
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      overflow: 'hidden',
+    },
+    fill: {
+      height: '100%',
+      borderRadius: 999,
+    },
+    alertText: {
+      color: colors.danger,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    splitRow: {
+      flexDirection: 'row',
+      gap: 8,
+    },
+    statPill: {
+      flex: 1,
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: 10,
+      alignItems: 'center',
+    },
+    statValueFree: {
+      color: colors.success,
+      fontSize: 18,
+      fontWeight: '800',
+    },
+    statValuePaid: {
+      color: colors.warning,
+      fontSize: 18,
+      fontWeight: '800',
+    },
+    statLabel: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      fontWeight: '600',
+    },
+    breakdownBox: {
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      padding: 10,
+      gap: 4,
+    },
+    breakdownText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 17,
+    },
+    tokensText: {
+      color: colors.textMuted,
+      fontSize: 11,
+      fontFamily: 'monospace',
+    },
+  });

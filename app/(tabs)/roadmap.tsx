@@ -18,7 +18,7 @@ import {
   type CEFRLevel,
   type CurriculumUnit,
 } from '../../src/domain/types';
-import { COLORS } from '../../src/theme/colors';
+import { useAppTheme, useThemedStyles, type ThemeColors } from '../../src/theme/colors';
 
 interface RoadmapSection {
   title: string;
@@ -29,6 +29,8 @@ interface RoadmapSection {
 type LevelFilter = 'ALL' | CEFRLevel;
 
 export default function RoadmapScreen() {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const router = useRouter();
   const { db, profile, currentUnit, stats } = useDb();
   const [units, setUnits] = useState<CurriculumUnit[]>([]);
@@ -88,7 +90,7 @@ export default function RoadmapScreen() {
               style={styles.activeShortcutBtn}
               onPress={() => openUnitInTutor(currentUnit.id)}
             >
-              <Ionicons name="play" size={14} color={COLORS.bg} />
+              <Ionicons name="play" size={14} color={colors.onAccent} />
               <Text style={styles.activeShortcutText}>{currentUnit.id}</Text>
             </Pressable>
           ) : null}
@@ -175,23 +177,23 @@ export default function RoadmapScreen() {
             item.status === 'mastered'
               ? {
                   label: `Dominada (${item.mastery_score}%)`,
-                  color: COLORS.success,
-                  bg: COLORS.successSoft,
+                  color: colors.success,
+                  bg: colors.successSoft,
                   icon: 'checkmark-circle' as const,
                 }
               : item.status === 'in_progress'
                 ? {
                     label: isChallenge
-                      ? `Roleplay TBLT (${item.mastery_score}%)`
+                      ? `Misión final (${item.mastery_score}%)`
                       : `En curso (${item.mastery_score}%)`,
-                    color: isChallenge ? COLORS.warning : COLORS.accent,
-                    bg: isChallenge ? COLORS.warningSoft : COLORS.accentSoft,
+                    color: isChallenge ? colors.warning : colors.accentText,
+                    bg: isChallenge ? colors.warningSoft : colors.accentSoft,
                     icon: 'play-circle' as const,
                   }
                 : {
                     label: 'Bloqueada',
-                    color: COLORS.textMuted,
-                    bg: COLORS.bg,
+                    color: colors.textMuted,
+                    bg: colors.bg,
                     icon: 'lock-closed' as const,
                   };
 
@@ -226,8 +228,8 @@ export default function RoadmapScreen() {
                       {
                         width: `${item.mastery_score}%`,
                         backgroundColor: isChallenge
-                          ? COLORS.warning
-                          : COLORS.accent,
+                          ? colors.warning
+                          : colors.accent,
                       },
                     ]}
                   />
@@ -291,7 +293,7 @@ export default function RoadmapScreen() {
                   </Text>
 
                   <Text style={styles.detailLabel}>
-                    Misión Roleplay TBLT (&gt;= 80/100):
+                    Misión final (Meta: 80/100):
                   </Text>
                   <Text style={styles.detailText}>
                     {item.mini_challenge_prompt}
@@ -312,17 +314,18 @@ export default function RoadmapScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
   },
   header: {
     paddingHorizontal: 16,
     paddingTop: 12,
     paddingBottom: 10,
-    backgroundColor: COLORS.card,
-    borderBottomColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderBottomColor: colors.border,
     borderBottomWidth: 1,
     gap: 10,
   },
@@ -336,12 +339,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   title: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 20,
     fontWeight: '800',
   },
   subtitle: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     marginTop: 2,
   },
@@ -349,25 +352,25 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 999,
     paddingHorizontal: 12,
     paddingVertical: 7,
   },
   activeShortcutText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 12,
     fontWeight: '800',
   },
   overallTrack: {
     height: 7,
     borderRadius: 999,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     overflow: 'hidden',
   },
   overallFill: {
     height: '100%',
-    backgroundColor: COLORS.success,
+    backgroundColor: colors.success,
     borderRadius: 999,
   },
   filterRow: {
@@ -375,24 +378,24 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   filterPill: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 5,
   },
   filterPillActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.userBubbleBorder,
   },
   filterText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '700',
   },
   filterTextActive: {
-    color: COLORS.accent,
+    color: colors.accentText,
   },
   listContent: {
     padding: 16,
@@ -406,18 +409,18 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   sectionTitle: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 16,
     fontWeight: '800',
   },
   sectionMeta: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '600',
   },
   unitCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 14,
     padding: 14,
@@ -425,8 +428,8 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   unitCardActive: {
-    borderColor: COLORS.accent,
-    backgroundColor: COLORS.cardElevated,
+    borderColor: colors.accent,
+    backgroundColor: colors.cardElevated,
   },
   unitTop: {
     flexDirection: 'row',
@@ -434,15 +437,15 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
   },
   unitIdBox: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 8,
     paddingVertical: 4,
   },
   unitId: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontFamily: 'monospace',
     fontSize: 12,
     fontWeight: '700',
@@ -452,17 +455,17 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   unitTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 15,
     fontWeight: '700',
   },
   unitGrammar: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
   },
   unitProgressTrack: {
     height: 6,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     borderRadius: 999,
     overflow: 'hidden',
   },
@@ -493,52 +496,52 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   durationText: {
-    color: COLORS.textMuted,
+    color: colors.textMuted,
     fontSize: 12,
   },
   practiceNowBtn: {
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 5,
   },
   practiceNowText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 12,
     fontWeight: '800',
   },
   reviewNowBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
   reviewNowText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 12,
     fontWeight: '700',
   },
   detailBox: {
-    borderTopColor: COLORS.border,
+    borderTopColor: colors.border,
     borderTopWidth: 1,
     paddingTop: 10,
     gap: 4,
   },
   detailLabel: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 12,
     fontWeight: '700',
     marginTop: 4,
   },
   detailText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 18,
   },
   completedDateText: {
-    color: COLORS.success,
+    color: colors.success,
     fontSize: 12,
     fontWeight: '600',
     marginTop: 6,

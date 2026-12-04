@@ -18,6 +18,15 @@
         "buildType": "apk"
       }
     },
+    "share": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "CLEAN_BUILD_NO_KEYS": "1"
+      }
+    },
     "production": {
       "environment": "production",
       "autoIncrement": true,

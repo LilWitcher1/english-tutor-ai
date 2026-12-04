@@ -378,6 +378,12 @@ Cuando `placement_completed = 1`:
 - **`TutorAvatar.tsx` (`react-native-svg`, coste 0 €):** avatar compacto 2D encima del chat con 4 estados en tiempo real (`idle` con parpadeo periódico, `listening` reactivo al nivel del micrófono, `thinking` con gesto pensativo, y `speaking` con animación de boca sincronizada a `subscribeTtsSpeaking` de `ttsService.ts`).
 - **Migración SQLite V5 y `settings.tsx`:** `avatar_enabled` (por defecto activado) y `avatar_style` (`alex | maya | nova`) editables desde Ajustes con vista previa interactiva.
 
+### 5.8 Claves API por Dispositivo (BYOK con `expo-secure-store`) y Perfil APK Limpio (`share`)
+- **`src/config/apiKeyStore.ts` + `expo-secure-store`:** guarda las claves `GEMINI_API_KEY_FREE` y `GEMINI_API_KEY_PAID` cifradas en el almacenamiento seguro del teléfono del usuario y las hidrata al arrancar en `DbProvider.tsx` (`subscribeApiKeyChanges` actualiza todas las pantallas al instante).
+- **Prioridad en `src/config/env.ts`:** `secure_store` > `expo_extra` > `process_env` > `missing`. Las copias de seguridad SQLite JSON jamás exportan claves API.
+- **UI en `app/env-setup.tsx` y `app/(tabs)/settings.tsx`:** `ApiKeyManagerCard.tsx` guía paso a paso para obtener una clave gratuita en `aistudio.google.com/apikey` (`AIza` / `AQ.`), permite pegarla, cambiarla o borrarla del teléfono.
+- **Perfil `share` en `eas.json` (`CLEAN_BUILD_NO_KEYS=1` en `app.config.ts`):** genera un `.apk` limpio sin claves incrustadas listo para compartir con cualquier persona, manteniendo intacto el perfil `preview` personal.
+
 ---
 
 ## 6. Seguridad (`.env`) y Control de Costes (Presupuesto 10 €/mes)

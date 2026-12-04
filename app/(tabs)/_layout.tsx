@@ -1,23 +1,25 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
-import { COLORS } from '../../src/theme/colors';
+import { useAppTheme } from '../../src/theme/colors';
 
 export default function TabsLayout() {
+  const { colors } = useAppTheme();
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
         tabBarStyle: {
-          backgroundColor: COLORS.card,
-          borderTopColor: COLORS.border,
-          height: 64,
+          backgroundColor: colors.surface1,
+          borderTopColor: colors.border,
+          borderTopWidth: 1,
+          height: 62,
           paddingBottom: 8,
           paddingTop: 6,
         },
-        tabBarActiveTintColor: COLORS.accent,
-        tabBarInactiveTintColor: COLORS.textMuted,
+        tabBarActiveTintColor: colors.accent,
+        tabBarInactiveTintColor: colors.textMuted,
         tabBarLabelStyle: {
-          fontSize: 12,
+          fontSize: 10.5,
           fontWeight: '600',
         },
       }}
@@ -29,6 +31,32 @@ export default function TabsLayout() {
           tabBarIcon: ({ color, size, focused }) => (
             <Ionicons
               name={focused ? 'mic' : 'mic-outline'}
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="roleplays"
+        options={{
+          title: 'Roles',
+          tabBarIcon: ({ color, size, focused }) => (
+            <Ionicons
+              name={focused ? 'chatbubbles' : 'chatbubbles-outline'}
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="stories"
+        options={{
+          title: 'Historias',
+          tabBarIcon: ({ color, size, focused }) => (
+            <Ionicons
+              name={focused ? 'book' : 'book-outline'}
               size={size}
               color={typeof color === 'string' ? color : undefined}
             />

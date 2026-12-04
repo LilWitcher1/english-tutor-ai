@@ -8,8 +8,14 @@ export type MistakeCategory = 'pronunciation' | 'grammar' | 'vocabulary';
 export type ApiKeyTier = 'free' | 'paid';
 export type BaseAccent = 'en-US' | 'en-GB';
 export type TtsEngine = 'gemini_tts' | 'local_speech';
+export const API_KEY_MODES = ['free_first', 'paid_only', 'free_only'] as const;
+export type ApiKeyMode = (typeof API_KEY_MODES)[number];
 export type CorrectionStrictness = 'gentle' | 'balanced' | 'strict';
-export type PracticeMode = 'normal_unit' | 'mistake_drill' | 'shadowing';
+export type PracticeMode =
+  | 'normal_unit'
+  | 'unit_review'
+  | 'mistake_drill'
+  | 'shadowing';
 export const TUTOR_EMOTIONS = [
   'neutral',
   'happy',
@@ -24,6 +30,14 @@ export type TutorEmotion = (typeof TUTOR_EMOTIONS)[number];
 export const AVATAR_STYLES = ['alex', 'maya', 'nova'] as const;
 export type AvatarStyle = (typeof AVATAR_STYLES)[number];
 export type AvatarState = 'idle' | 'listening' | 'thinking' | 'speaking';
+export const APP_THEMES = [
+  'oscuro',
+  'claro',
+  'claro_calido',
+  'azul',
+  'classic_old',
+] as const;
+export type AppThemeId = (typeof APP_THEMES)[number];
 export type ApiCallType =
   | 'tutor_greeting'
   | 'tutor_turn'
@@ -75,6 +89,8 @@ export interface UserProfile {
   tts_engine: TtsEngine;
   gemini_tts_voice: string;
   preferred_model: GeminiModelId;
+  api_key_mode: ApiKeyMode;
+  allow_paid_tts: boolean;
   monthly_budget_eur: number;
   hands_free_mode: boolean;
   speech_rate_manual_override: boolean;
@@ -85,6 +101,7 @@ export interface UserProfile {
   extra_tutor_instructions: string;
   avatar_enabled: boolean;
   avatar_style: AvatarStyle;
+  app_theme: AppThemeId;
   created_at: string;
   updated_at: string;
 }
@@ -159,6 +176,31 @@ export interface ActiveSessionTurn {
   pronunciation_feedback: string | null;
   corrections_json: string | null;
   created_at: string;
+}
+
+export interface ChatHistoryEntry {
+  id: number;
+  day_key: string;
+  session_uid: string;
+  unit_id: string | null;
+  role: 'user' | 'tutor';
+  text_en: string;
+  text_es_hint: string | null;
+  corrections_json: string | null;
+  pronunciation_tip: string | null;
+  uk_difference: string | null;
+  connected_speech_tip: string | null;
+  turn_8_mini_summary: string | null;
+  session_chunks_json: string | null;
+  created_at: string;
+}
+
+export interface ChatHistoryDaySummary {
+  day_key: string;
+  message_count: number;
+  last_unit_id: string | null;
+  first_created_at: string;
+  last_created_at: string;
 }
 
 export interface CurriculumLevelStats {

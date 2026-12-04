@@ -20,6 +20,7 @@ import {
   GeminiRateLimitError,
   isResourceExhausted429,
   isTransientUnavailableError,
+  resetFreeKeyCooldownForTests,
   type GeminiClientLike,
 } from '../services/geminiService';
 import {
@@ -46,6 +47,7 @@ describe('Phase 2 — env.ts Node/dual-key, promptBuilder & geminiService', () =
   }
 
   afterEach(() => {
+    resetFreeKeyCooldownForTests();
     while (openDbs.length > 0) {
       openDbs.pop()?.close();
     }
@@ -649,5 +651,133 @@ describe('Phase 2 — env.ts Node/dual-key, promptBuilder & geminiService', () =
       ],
     });
     assert.equal(placementEval.data.estimated_cefr, 'B1');
+  });
+
+  it('recognizes Android fetch cancellation/502/504/408 as transient and falls back to flash-lite cleanly', async () => {
+    assert.equal(
+      isTransientUnavailableError(
+        new Error('fetch failed: Fetch request has been canceled')
+      ),
+      true
+    );
+    assert.equal(isTransientUnavailableError({ status: 502 }), true);
+    assert.equal(isTransientUnavailableError({ status: 504 }), true);
+    assert.equal(isTransientUnavailableError({ status: 408 }), true);
+    assert.equal(isTransientUnavailableError({ status: 429 }), false);
+
+    const db = createDb();
+    await applyMigrations(db);
+    await seedDatabase(db, loadRealCurriculum());
+
+    const calls: Array<{ key: string; model: string }> = [];
+    const service = createGeminiService({
+      db,
+      keysProvider: () => ({
+        freeKey: 'AQ.FreeKey1234567890123456',
+        paidKey: 'AIzaPaidKey1234567890123456',
+      }),
+      clientFactory: (apiKey: string): GeminiClientLike => ({
+        models: {
+          generateContent: async (params) => {
+            const model = String(params.model);
+            calls.push({ key: apiKey, model });
+            if (model === 'gemini-3.8-flash') {
+              throw new Error('fetch failed: Fetch request has been canceled');
+            }
+            return {
+              text: JSON.stringify({
+                tutor_reply_en: 'Got it! Tell me more about your AI app idea.',
+                tutor_reply_es_hint: '¡Entendido! Cuéntame más sobre tu app.',
+                transcription_user: 'I was working on AI projects.',
+                has_errors: false,
+                corrections: [],
+                pronunciation_feedback: '',
+                unit_progress_delta: 10,
+                unit_mastered: false,
+                mini_challenge_score: 0,
+                resolved_mistake_ids: [],
+              }),
+              usageMetadata: {
+                promptTokenCount: 220,
+                candidatesTokenCount: 45,
+                totalTokenCount: 265,
+              },
+            };
+          },
+        },
+      }),
+    });
+
+    const packet = await buildContextPacketFromDb(db);
+    const res = await service.sendTutorTurn({
+      packet,
+      recentTurns: [],
+      text: 'Hi there I was working on AI projects.',
+      turnNumberInSession: 1,
+    });
+
+    assert.equal(res.keyTier, 'free');
+    assert.equal(res.model, 'gemini-3.5-flash-lite');
+    assert.deepEqual(calls, [
+      { key: 'AQ.FreeKey1234567890123456', model: 'gemini-3.8-flash' },
+      { key: 'AQ.FreeKey1234567890123456', model: 'gemini-3.5-flash-lite' },
+    ]);
+  });
+
+  it('normalizes timeout-induced fetch cancellation to a clear Spanish TimeoutError when fallback also times out', async () => {
+    const db = createDb();
+    await applyMigrations(db);
+    await seedDatabase(db, loadRealCurriculum());
+
+    const attemptedModels: string[] = [];
+    const service = createGeminiService({
+      db,
+      requestTimeoutMs: 40,
+      keysProvider: () => ({
+        freeKey: 'AQ.FreeKey1234567890123456',
+        paidKey: 'AIzaPaidKey1234567890123456',
+      }),
+      clientFactory: (): GeminiClientLike => ({
+        models: {
+          generateContent: (params) =>
+            new Promise((_resolve, reject) => {
+              attemptedModels.push(String(params.model));
+              const signal = params.config?.abortSignal;
+              if (signal?.aborted) {
+                reject(new Error('fetch failed: Fetch request has been canceled'));
+                return;
+              }
+              signal?.addEventListener(
+                'abort',
+                () =>
+                  reject(
+                    new Error('fetch failed: Fetch request has been canceled')
+                  ),
+                { once: true }
+              );
+            }),
+        },
+      }),
+    });
+
+    const packet = await buildContextPacketFromDb(db);
+    await assert.rejects(
+      () =>
+        service.sendTutorTurn({
+          packet,
+          recentTurns: [],
+          text: 'Testing timeout behavior.',
+          turnNumberInSession: 1,
+        }),
+      (err: Error) =>
+        err.name === 'TimeoutError' &&
+        err.message.includes('La respuesta de Gemini tardó más de') &&
+        !err.message.includes('Fetch request has been canceled')
+    );
+
+    assert.deepEqual(attemptedModels, [
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+    ]);
   });
 });

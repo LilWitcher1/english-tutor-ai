@@ -3,7 +3,11 @@ import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { CHUNK_GOAL_TARGET } from '../domain/acquisitionHelpers';
 import type { SessionChunkItem } from '../domain/tutorSchemas';
-import { COLORS } from '../theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../theme/colors';
 
 interface ChunksGoalBarProps {
   chunks: readonly SessionChunkItem[];
@@ -16,7 +20,9 @@ export function ChunksGoalBar({
   usedChunks,
   onPlayExample,
 }: ChunksGoalBarProps) {
-  const [expanded, setExpanded] = useState(true);
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
+  const [expanded, setExpanded] = useState(false);
   const [inspectedIdx, setInspectedIdx] = useState<number | null>(null);
 
   if (chunks.length === 0) {
@@ -35,22 +41,23 @@ export function ChunksGoalBar({
         <View style={styles.titleWrap}>
           <Ionicons
             name={goalMet ? 'checkmark-circle' : 'layers-outline'}
-            size={15}
-            color={goalMet ? COLORS.success : COLORS.accent}
+            size={14}
+            color={goalMet ? colors.success : colors.accentText}
           />
-          <Text style={styles.title}>
-            Chunks reales ({usedCount}/{chunks.length}) · Meta: usa ≥{' '}
-            {CHUNK_GOAL_TARGET}
+          <Text style={styles.title} numberOfLines={1}>
+            Chunks reales ({usedCount}/{chunks.length})
           </Text>
         </View>
         <View style={styles.rightMeta}>
           {goalMet ? (
-            <Text style={styles.goalMetBadge}>¡Meta cumplida!</Text>
-          ) : null}
+            <Text style={styles.goalMetBadge}>¡Meta!</Text>
+          ) : (
+            <Text style={styles.metaHint}>Meta: ≥ {CHUNK_GOAL_TARGET}</Text>
+          )}
           <Ionicons
             name={expanded ? 'chevron-up' : 'chevron-down'}
             size={15}
-            color={COLORS.textSecondary}
+            color={colors.textSecondary}
           />
         </View>
       </Pressable>
@@ -76,7 +83,7 @@ export function ChunksGoalBar({
                   <Ionicons
                     name={isUsed ? 'checkmark-circle' : 'ellipse-outline'}
                     size={13}
-                    color={isUsed ? COLORS.success : COLORS.textMuted}
+                    color={isUsed ? colors.success : colors.textMuted}
                   />
                   <Text
                     style={[
@@ -110,7 +117,7 @@ export function ChunksGoalBar({
                     <Ionicons
                       name="volume-high-outline"
                       size={14}
-                      color={COLORS.accent}
+                      color={colors.accent}
                     />
                   </Pressable>
                 ) : null}
@@ -127,110 +134,116 @@ export function ChunksGoalBar({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    backgroundColor: COLORS.card,
-    borderBottomColor: COLORS.border,
-    borderBottomWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    gap: 8,
-  },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  titleWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flex: 1,
-  },
-  title: {
-    color: COLORS.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  rightMeta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  goalMetBadge: {
-    color: COLORS.success,
-    backgroundColor: COLORS.successSoft,
-    fontSize: 10,
-    fontWeight: '800',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  body: {
-    gap: 6,
-  },
-  chipsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  chip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-  },
-  chipUsed: {
-    backgroundColor: COLORS.successSoft,
-    borderColor: COLORS.success,
-  },
-  chipInspected: {
-    borderColor: COLORS.accent,
-  },
-  chipText: {
-    color: COLORS.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  chipTextUsed: {
-    color: COLORS.success,
-  },
-  detailBox: {
-    backgroundColor: COLORS.bg,
-    borderRadius: 8,
-    padding: 8,
-    gap: 3,
-  },
-  detailMeaning: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  exampleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  detailExample: {
-    color: COLORS.textPrimary,
-    fontSize: 12,
-    fontStyle: 'italic',
-    flex: 1,
-  },
-  playTinyBtn: {
-    padding: 4,
-    borderRadius: 999,
-    backgroundColor: COLORS.accentSoft,
-  },
-  tapHint: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    container: {
+      backgroundColor: colors.surface1,
+      borderBottomColor: colors.border,
+      borderBottomWidth: 1,
+      paddingHorizontal: 14,
+      paddingVertical: 6,
+      gap: 8,
+    },
+    headerRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+    },
+    titleWrap: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      flex: 1,
+    },
+    title: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    rightMeta: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    metaHint: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      fontWeight: '600',
+    },
+    goalMetBadge: {
+      color: colors.success,
+      backgroundColor: colors.successSoft,
+      fontSize: 10,
+      fontWeight: '800',
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+    },
+    body: {
+      gap: 6,
+    },
+    chipsRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 6,
+    },
+    chip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      backgroundColor: colors.surface2,
+      borderColor: colors.borderButton,
+      borderWidth: 1,
+      borderRadius: 999,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+    },
+    chipUsed: {
+      backgroundColor: colors.successSoft,
+      borderColor: 'transparent',
+    },
+    chipInspected: {
+      borderColor: colors.accentText,
+    },
+    chipText: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    chipTextUsed: {
+      color: colors.success,
+    },
+    detailBox: {
+      backgroundColor: colors.bg,
+      borderRadius: 8,
+      padding: 8,
+      gap: 3,
+    },
+    detailMeaning: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '600',
+    },
+    exampleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+    },
+    detailExample: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontStyle: 'italic',
+      flex: 1,
+    },
+    playTinyBtn: {
+      padding: 4,
+      borderRadius: 999,
+      backgroundColor: colors.accentSoft,
+    },
+    tapHint: {
+      color: colors.textMuted,
+      fontSize: 11,
+    },
+  });

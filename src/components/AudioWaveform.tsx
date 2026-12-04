@@ -3,7 +3,7 @@ import {
   formatRecordingDuration,
   MAX_RECORDING_DURATION_MS,
 } from '../services/audioService';
-import { COLORS } from '../theme/colors';
+import { useThemedStyles, type ThemeColors } from '../theme/colors';
 
 interface AudioWaveformProps {
   level: number;
@@ -18,6 +18,7 @@ export function AudioWaveform({
   durationMs,
   label = 'Grabando (manual)',
 }: AudioWaveformProps) {
+  const styles = useThemedStyles(createStyles);
   const clampedLevel = Math.max(0.08, Math.min(1, level));
 
   return (
@@ -48,46 +49,47 @@ export function AudioWaveform({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: COLORS.dangerSoft,
-    borderColor: COLORS.danger,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: COLORS.danger,
-  },
-  label: {
-    color: COLORS.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  barsRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-    height: 24,
-  },
-  bar: {
-    width: 3,
-    borderRadius: 2,
-    backgroundColor: COLORS.accent,
-  },
-  timer: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-    fontFamily: 'monospace',
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    container: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      backgroundColor: colors.dangerSoft,
+      borderColor: colors.danger,
+      borderWidth: 1,
+      borderRadius: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    dot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      backgroundColor: colors.danger,
+    },
+    label: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    barsRow: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 3,
+      height: 24,
+    },
+    bar: {
+      width: 3,
+      borderRadius: 2,
+      backgroundColor: colors.accent,
+    },
+    timer: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      fontWeight: '700',
+      fontFamily: 'monospace',
+    },
+  });

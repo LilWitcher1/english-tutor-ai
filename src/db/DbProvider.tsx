@@ -5,6 +5,13 @@ import React, {
   useEffect,
   useState,
 } from 'react';
+import {
+  getEnvStatus,
+  hydrateStoredApiKeys,
+  subscribeApiKeyChanges,
+  type EnvStatus,
+} from '../config/env';
+import { hydrateDriveSyncConfig } from '../config/driveSyncStore';
 import type { CurriculumStats, CurriculumUnit, UserProfile } from '../domain/types';
 import { initializeDatabase } from './client';
 import { getCurriculumStats, getCurrentUnit } from './repositories/curriculumRepo';
@@ -22,6 +29,7 @@ export interface DbContextValue {
   stats: CurriculumStats | null;
   mistakeCounts: { total: number; active: number; due: number; resolved: number };
   monthlyUsage: MonthlyUsageSummary | null;
+  envStatus: EnvStatus;
   refresh: () => Promise<void>;
 }
 
@@ -36,6 +44,7 @@ const DbContext = createContext<DbContextValue>({
   stats: null,
   mistakeCounts: DEFAULT_MISTAKE_COUNTS,
   monthlyUsage: null,
+  envStatus: getEnvStatus(),
   refresh: async () => {},
 });
 
@@ -48,6 +57,13 @@ export function DbProvider({ children }: { children: React.ReactNode }) {
   const [stats, setStats] = useState<CurriculumStats | null>(null);
   const [mistakeCounts, setMistakeCounts] = useState(DEFAULT_MISTAKE_COUNTS);
   const [monthlyUsage, setMonthlyUsage] = useState<MonthlyUsageSummary | null>(null);
+  const [envStatus, setEnvStatus] = useState<EnvStatus>(() => getEnvStatus());
+
+  useEffect(() => {
+    return subscribeApiKeyChanges(() => {
+      setEnvStatus(getEnvStatus());
+    });
+  }, []);
 
   const loadSnapshot = useCallback(async (database: SqlDatabase) => {
     const [nextProfile, nextUnit, nextStats, nextMistakes, nextUsage] =
@@ -64,11 +80,14 @@ export function DbProvider({ children }: { children: React.ReactNode }) {
     setStats(nextStats);
     setMistakeCounts(nextMistakes);
     setMonthlyUsage(nextUsage);
+    setEnvStatus(getEnvStatus());
   }, []);
 
   const boot = useCallback(async () => {
     try {
       setError(null);
+      await Promise.all([hydrateStoredApiKeys(), hydrateDriveSyncConfig()]);
+      setEnvStatus(getEnvStatus());
       const database = await initializeDatabase();
       setDb(database);
       await loadSnapshot(database);
@@ -84,6 +103,8 @@ export function DbProvider({ children }: { children: React.ReactNode }) {
   }, [loadSnapshot]);
 
   const refresh = useCallback(async () => {
+    await hydrateStoredApiKeys();
+    setEnvStatus(getEnvStatus());
     if (!db) {
       await boot();
       return;
@@ -106,6 +127,7 @@ export function DbProvider({ children }: { children: React.ReactNode }) {
         stats,
         mistakeCounts,
         monthlyUsage,
+        envStatus,
         refresh,
       }}
     >

@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { SCHEMA_VERSION } from '../db/schema';
 import type { SqlDatabase } from '../db/types';
-import { AVATAR_STYLES, CEFR_LEVELS } from '../domain/types';
+import {
+  API_KEY_MODES,
+  APP_THEMES,
+  AVATAR_STYLES,
+  CEFR_LEVELS,
+} from '../domain/types';
 
 export const BACKUP_FORMAT_ID = 'english_tutor_sqlite_backup' as const;
 
@@ -15,9 +20,14 @@ const BackupProfileRowZod = z.object({
   placement_completed: z.union([z.number().int().min(0).max(1), z.boolean()]),
   last_session_at: z.string().nullable(),
   tts_voice_id: z.string().nullable(),
-  tts_engine: z.enum(['gemini_tts', 'local_speech']).optional().default('gemini_tts'),
+  tts_engine: z.enum(['gemini_tts', 'local_speech']).optional().default('local_speech'),
   gemini_tts_voice: z.string().min(1).optional().default('Kore'),
   preferred_model: z.enum(['gemini-3.8-flash', 'gemini-3.5-flash-lite']),
+  api_key_mode: z.enum(API_KEY_MODES).optional().default('free_first'),
+  allow_paid_tts: z
+    .union([z.number().int().min(0).max(1), z.boolean()])
+    .optional()
+    .default(0),
   monthly_budget_eur: z.number().positive(),
   hands_free_mode: z.union([z.number().int().min(0).max(1), z.boolean()]),
   speech_rate_manual_override: z.union([
@@ -43,6 +53,7 @@ const BackupProfileRowZod = z.object({
     .optional()
     .default(1),
   avatar_style: z.enum(AVATAR_STYLES).optional().default('alex'),
+  app_theme: z.enum(APP_THEMES).optional().default('oscuro'),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -115,6 +126,44 @@ const BackupUsageRowZod = z.object({
   created_at: z.string(),
 });
 
+const BackupChatHistoryRowZod = z.object({
+  id: z.number().int().positive(),
+  day_key: z.string().min(1),
+  session_uid: z.string().min(1),
+  unit_id: z.string().nullable(),
+  role: z.enum(['user', 'tutor']),
+  text_en: z.string(),
+  text_es_hint: z.string().nullable().optional().default(null),
+  corrections_json: z.string().nullable().optional().default(null),
+  pronunciation_tip: z.string().nullable().optional().default(null),
+  uk_difference: z.string().nullable().optional().default(null),
+  connected_speech_tip: z.string().nullable().optional().default(null),
+  turn_8_mini_summary: z.string().nullable().optional().default(null),
+  session_chunks_json: z.string().nullable().optional().default(null),
+  created_at: z.string(),
+});
+
+const BackupRoleplaySessionRowZod = z.object({
+  scenario_id: z.string().min(1),
+  messages_json: z.string(),
+  turn_number: z.number().int().min(1),
+  progress_pct: z.number().int().min(0).max(100),
+  completed: z.union([z.number().int().min(0).max(1), z.boolean()]),
+  completed_feedback: z.string().nullable().optional().default(null),
+  xp_awarded_total: z.number().int().min(0).optional().default(0),
+  updated_at: z.string(),
+});
+
+const BackupStoryProgressRowZod = z.object({
+  story_id: z.string().min(1),
+  current_step: z.number().int().min(0),
+  completed: z.union([z.number().int().min(0).max(1), z.boolean()]),
+  correct_answers: z.number().int().min(0),
+  total_questions: z.number().int().min(0),
+  xp_awarded: z.number().int().min(0).optional().default(0),
+  updated_at: z.string(),
+});
+
 export const BackupSnapshotZodSchema = z.object({
   format: z.literal(BACKUP_FORMAT_ID),
   schema_version: z.number().int().min(1),
@@ -125,6 +174,15 @@ export const BackupSnapshotZodSchema = z.object({
     mistake_bank: z.array(BackupMistakeRowZod),
     session_summaries: z.array(BackupSummaryRowZod),
     api_usage_log: z.array(BackupUsageRowZod),
+    chat_history: z.array(BackupChatHistoryRowZod).optional().default([]),
+    roleplay_sessions: z
+      .array(BackupRoleplaySessionRowZod)
+      .optional()
+      .default([]),
+    story_progress: z
+      .array(BackupStoryProgressRowZod)
+      .optional()
+      .default([]),
   }),
 });
 
@@ -160,6 +218,9 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
     mistakeRows,
     summaryRows,
     usageRows,
+    chatHistoryRows,
+    roleplaySessionRows,
+    storyProgressRows,
   ] = await Promise.all([
     db.getAllAsync<Record<string, unknown>>('SELECT * FROM user_profile WHERE id = 1'),
     db.getAllAsync<Record<string, unknown>>(
@@ -174,6 +235,15 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
     db.getAllAsync<Record<string, unknown>>(
       'SELECT * FROM api_usage_log ORDER BY id ASC'
     ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM chat_history ORDER BY id ASC'
+    ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM roleplay_sessions ORDER BY updated_at DESC'
+    ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM story_progress ORDER BY updated_at DESC'
+    ),
   ]);
 
   const rawSnapshot = {
@@ -186,6 +256,9 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
       mistake_bank: mistakeRows,
       session_summaries: summaryRows,
       api_usage_log: usageRows,
+      chat_history: chatHistoryRows,
+      roleplay_sessions: roleplaySessionRows,
+      story_progress: storyProgressRows,
     },
   };
 
@@ -228,6 +301,9 @@ export async function importDatabaseBackup(
   await db.withTransactionAsync(async () => {
     // Delete in strict FK child-to-parent order
     await db.execAsync(`
+      DELETE FROM story_progress;
+      DELETE FROM roleplay_sessions;
+      DELETE FROM chat_history;
       DELETE FROM active_session_turns;
       DELETE FROM api_usage_log;
       DELETE FROM session_summaries;
@@ -276,11 +352,12 @@ export async function importDatabaseBackup(
       `INSERT INTO user_profile (
         id, cefr_level, current_unit_id, xp, streak_days, speech_rate,
         placement_completed, last_session_at, tts_voice_id, tts_engine,
-        gemini_tts_voice, preferred_model, monthly_budget_eur, hands_free_mode,
+        gemini_tts_voice, preferred_model, api_key_mode, allow_paid_tts,
+        monthly_budget_eur, hands_free_mode,
         speech_rate_manual_override, base_accent, uk_notes_enabled,
         correction_strictness, audio_first_mode, extra_tutor_instructions,
-        avatar_enabled, avatar_style, created_at, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        avatar_enabled, avatar_style, app_theme, created_at, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         p.cefr_level,
         safeCurrentUnitId,
@@ -290,9 +367,11 @@ export async function importDatabaseBackup(
         toIntFlag(p.placement_completed, 0),
         p.last_session_at,
         p.tts_voice_id,
-        p.tts_engine ?? 'gemini_tts',
+        p.tts_engine ?? 'local_speech',
         p.gemini_tts_voice ?? 'Kore',
         p.preferred_model,
+        p.api_key_mode ?? 'free_first',
+        toIntFlag(p.allow_paid_tts, 0),
         p.monthly_budget_eur,
         toIntFlag(p.hands_free_mode, 0),
         toIntFlag(p.speech_rate_manual_override, 0),
@@ -303,6 +382,7 @@ export async function importDatabaseBackup(
         p.extra_tutor_instructions ?? '',
         toIntFlag(p.avatar_enabled, 1),
         p.avatar_style ?? 'alex',
+        p.app_theme ?? 'oscuro',
         p.created_at,
         p.updated_at,
       ]
@@ -377,6 +457,70 @@ export async function importDatabaseBackup(
           u.estimated_cost_usd,
           u.estimated_cost_eur,
           u.created_at,
+        ]
+      );
+    }
+
+    for (const h of snapshot.tables.chat_history) {
+      const safeUnitId = h.unit_id && unitIds.has(h.unit_id) ? h.unit_id : null;
+      await db.runAsync(
+        `INSERT INTO chat_history (
+          id, day_key, session_uid, unit_id, role, text_en, text_es_hint,
+          corrections_json, pronunciation_tip, uk_difference,
+          connected_speech_tip, turn_8_mini_summary, session_chunks_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          h.id,
+          h.day_key,
+          h.session_uid,
+          safeUnitId,
+          h.role,
+          h.text_en,
+          h.text_es_hint ?? null,
+          h.corrections_json ?? null,
+          h.pronunciation_tip ?? null,
+          h.uk_difference ?? null,
+          h.connected_speech_tip ?? null,
+          h.turn_8_mini_summary ?? null,
+          h.session_chunks_json ?? null,
+          h.created_at,
+        ]
+      );
+    }
+
+    for (const r of snapshot.tables.roleplay_sessions) {
+      await db.runAsync(
+        `INSERT INTO roleplay_sessions (
+          scenario_id, messages_json, turn_number, progress_pct, completed,
+          completed_feedback, xp_awarded_total, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          r.scenario_id,
+          r.messages_json,
+          r.turn_number,
+          r.progress_pct,
+          toIntFlag(r.completed, 0),
+          r.completed_feedback ?? null,
+          r.xp_awarded_total ?? 0,
+          r.updated_at,
+        ]
+      );
+    }
+
+    for (const st of snapshot.tables.story_progress) {
+      await db.runAsync(
+        `INSERT INTO story_progress (
+          story_id, current_step, completed, correct_answers, total_questions,
+          xp_awarded, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          st.story_id,
+          st.current_step,
+          toIntFlag(st.completed, 0),
+          st.correct_answers,
+          st.total_questions,
+          st.xp_awarded ?? 0,
+          st.updated_at,
         ]
       );
     }

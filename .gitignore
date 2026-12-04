@@ -46,3 +46,19 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+/dist-apk/
+
+# Windows Electron desktop app
+desktop/node_modules/
+desktop/dist/
+desktop/dist-electron/
+desktop/release/
+
+# packaged binaries, archives & local secret stores
+desktop/release.rar
+*.rar
+*.apk
+*.exe
+*.keystore
+keys.enc.json
+desktop/.env

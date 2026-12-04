@@ -2,7 +2,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { TutorCorrection } from '../domain/tutorSchemas';
-import { COLORS } from '../theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../theme/colors';
 
 export interface FeedbackCardProps {
   corrections: TutorCorrection[];
@@ -21,6 +25,8 @@ export function FeedbackCard({
   turn8MiniSummary,
   defaultExpanded = false,
 }: FeedbackCardProps) {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const [expanded, setExpanded] = useState(defaultExpanded);
 
   const hasContent =
@@ -41,36 +47,36 @@ export function FeedbackCard({
         corrections.length === 1
           ? '1 corrección'
           : `${corrections.length} correcciones`,
-      color: COLORS.warning,
-      bg: COLORS.warningSoft,
+      color: colors.warning,
+      bg: colors.warningSoft,
     });
   }
   if (pronunciationTip) {
     badges.push({
       label: 'Pronunciación',
-      color: COLORS.accent,
-      bg: COLORS.accentSoft,
+      color: colors.accentText,
+      bg: colors.accentSoft,
     });
   }
   if (ukDifference) {
     badges.push({
       label: 'Nota UK',
-      color: COLORS.textPrimary,
-      bg: COLORS.bg,
+      color: colors.textPrimary,
+      bg: colors.bg,
     });
   }
   if (connectedSpeechTip) {
     badges.push({
       label: 'Connected Speech',
-      color: COLORS.success,
-      bg: COLORS.successSoft,
+      color: colors.success,
+      bg: colors.successSoft,
     });
   }
   if (turn8MiniSummary) {
     badges.push({
       label: 'Resumen Turno 8',
-      color: COLORS.accent,
-      bg: COLORS.accentSoft,
+      color: colors.accentText,
+      bg: colors.accentSoft,
     });
   }
 
@@ -95,7 +101,7 @@ export function FeedbackCard({
         <Ionicons
           name={expanded ? 'chevron-up' : 'chevron-down'}
           size={18}
-          color={COLORS.textSecondary}
+          color={colors.textSecondary}
         />
       </Pressable>
 
@@ -146,95 +152,96 @@ export function FeedbackCard({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    backgroundColor: COLORS.cardElevated,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 12,
-    overflow: 'hidden',
-    marginTop: 6,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 8,
-  },
-  badgesRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    flex: 1,
-  },
-  badge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  badgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  body: {
-    borderTopColor: COLORS.border,
-    borderTopWidth: 1,
-    padding: 12,
-    gap: 10,
-  },
-  sectionBox: {
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    padding: 10,
-    gap: 3,
-  },
-  summaryBox: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
-    gap: 4,
-  },
-  sectionTag: {
-    color: COLORS.warning,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  tipTag: {
-    color: COLORS.accent,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  connectedTag: {
-    color: COLORS.success,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  ukTag: {
-    color: COLORS.textPrimary,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  wrongText: {
-    color: COLORS.danger,
-    fontSize: 13,
-  },
-  correctText: {
-    color: COLORS.success,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  nativeText: {
-    color: COLORS.textPrimary,
-    fontSize: 13,
-  },
-  explainText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    lineHeight: 18,
-    marginTop: 2,
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    container: {
+      backgroundColor: colors.surface2,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+      overflow: 'hidden',
+      marginTop: 6,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      gap: 8,
+    },
+    badgesRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 6,
+      flex: 1,
+    },
+    badge: {
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 999,
+    },
+    badgeText: {
+      fontSize: 11,
+      fontWeight: '700',
+    },
+    body: {
+      borderTopColor: colors.border,
+      borderTopWidth: 1,
+      padding: 12,
+      gap: 10,
+    },
+    sectionBox: {
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      padding: 10,
+      gap: 3,
+    },
+    summaryBox: {
+      backgroundColor: colors.accentSoft,
+      borderColor: colors.userBubbleBorder,
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: 10,
+      gap: 4,
+    },
+    sectionTag: {
+      color: colors.warning,
+      fontSize: 11,
+      fontWeight: '800',
+    },
+    tipTag: {
+      color: colors.accentText,
+      fontSize: 11,
+      fontWeight: '800',
+    },
+    connectedTag: {
+      color: colors.success,
+      fontSize: 11,
+      fontWeight: '800',
+    },
+    ukTag: {
+      color: colors.textPrimary,
+      fontSize: 11,
+      fontWeight: '800',
+    },
+    wrongText: {
+      color: colors.danger,
+      fontSize: 13,
+    },
+    correctText: {
+      color: colors.success,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    nativeText: {
+      color: colors.textPrimary,
+      fontSize: 13,
+    },
+    explainText: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      lineHeight: 18,
+      marginTop: 2,
+    },
+  });

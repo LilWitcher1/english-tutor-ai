@@ -9,7 +9,7 @@ export type AnyGeminiModelId = GeminiModelId | GeminiTtsModelId;
 export const DEFAULT_GEMINI_TTS_MODEL: GeminiTtsModelId =
   'gemini-3.8-flash-lite-tts';
 
-export type EnvSource = 'expo_extra' | 'process_env' | 'missing';
+export type EnvSource = 'secure_store' | 'expo_extra' | 'process_env' | 'missing';
 
 export interface KeySlotStatus {
   configured: boolean;
@@ -127,13 +127,16 @@ export function resolveDualEnvStatus(params: {
   const activeModel = normalizeModelId(params.rawModel);
 
   return {
-    configured: free.configured,
-    isPlaceholder: free.isPlaceholder,
-    maskedKey: free.maskedKey,
+    configured: free.configured || paid.configured,
+    isPlaceholder:
+      !free.configured &&
+      !paid.configured &&
+      (free.isPlaceholder || paid.isPlaceholder),
+    maskedKey: free.maskedKey ?? paid.maskedKey,
     free,
     paid,
     activeModel,
-    source: free.source,
+    source: free.configured ? free.source : paid.source,
   };
 }
 

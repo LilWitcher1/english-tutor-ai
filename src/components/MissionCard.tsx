@@ -2,7 +2,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { RoleplayMission } from '../domain/tutorSchemas';
-import { COLORS } from '../theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../theme/colors';
 
 interface MissionCardProps {
   mission: RoleplayMission;
@@ -15,7 +19,11 @@ export function MissionCard({
   currentTurn,
   maxTurns,
 }: MissionCardProps) {
-  const [expanded, setExpanded] = useState(true);
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
+  const [expanded, setExpanded] = useState(false);
+  const clampedTurn = Math.min(currentTurn, maxTurns);
+  const pct = Math.min(100, Math.round((clampedTurn / maxTurns) * 100));
 
   return (
     <View style={styles.card}>
@@ -24,28 +32,35 @@ export function MissionCard({
         onPress={() => setExpanded((v) => !v)}
       >
         <View style={styles.titleRow}>
-          <Ionicons name="flag" size={15} color={COLORS.warning} />
-          <Text style={styles.title}>
-            Tu misión · Roleplay ({Math.min(currentTurn, maxTurns)}/{maxTurns}{' '}
-            turnos)
+          <Ionicons name="flag" size={14} color={colors.warning} />
+          <Text style={styles.title} numberOfLines={1}>
+            Tu misión · {clampedTurn}/{maxTurns}
           </Text>
         </View>
-        <Ionicons
-          name={expanded ? 'chevron-up' : 'chevron-down'}
-          size={16}
-          color={COLORS.warning}
-        />
+        <View style={styles.rightRow}>
+          <View style={styles.metaPill}>
+            <Text style={styles.metaPillText}>Meta: 80/100</Text>
+          </View>
+          <Ionicons
+            name={expanded ? 'chevron-up' : 'chevron-down'}
+            size={15}
+            color={colors.warning}
+          />
+        </View>
       </Pressable>
 
       {expanded ? (
         <View style={styles.body}>
+          <View style={styles.turnTrack}>
+            <View style={[styles.turnFill, { width: `${pct}%` }]} />
+          </View>
           <Text style={styles.persona}>
-            Personaje del tutor:{' '}
+            Personaje:{' '}
             <Text style={styles.personaValue}>{mission.tutor_persona}</Text>
           </Text>
           <Text style={styles.missionText}>{mission.user_mission_es}</Text>
           <Text style={styles.criteria}>
-            Objetivo (&gt;= 80/100): {mission.success_criteria_es}
+            Objetivo: {mission.success_criteria_es}
           </Text>
         </View>
       ) : null}
@@ -53,50 +68,83 @@ export function MissionCard({
   );
 }
 
-const styles = StyleSheet.create({
-  card: {
-    backgroundColor: COLORS.warningSoft,
-    borderBottomColor: COLORS.warning,
-    borderBottomWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    gap: 6,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  title: {
-    color: COLORS.warning,
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  body: {
-    gap: 3,
-  },
-  persona: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-  },
-  personaValue: {
-    color: COLORS.textPrimary,
-    fontWeight: '700',
-  },
-  missionText: {
-    color: COLORS.textPrimary,
-    fontSize: 13,
-    fontWeight: '700',
-    lineHeight: 18,
-  },
-  criteria: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
-    lineHeight: 16,
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    card: {
+      backgroundColor: colors.surface1,
+      borderBottomColor: colors.border,
+      borderBottomWidth: 1,
+      paddingHorizontal: 14,
+      paddingVertical: 6,
+      gap: 8,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+    },
+    titleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      flex: 1,
+    },
+    title: {
+      color: colors.warning,
+      fontSize: 12,
+      fontWeight: '800',
+    },
+    rightRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    metaPill: {
+      backgroundColor: colors.warningSoft,
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    metaPillText: {
+      color: colors.warning,
+      fontSize: 10,
+      fontWeight: '800',
+    },
+    body: {
+      backgroundColor: colors.surface2,
+      borderRadius: 12,
+      padding: 10,
+      gap: 4,
+    },
+    turnTrack: {
+      height: 4,
+      backgroundColor: colors.bg,
+      borderRadius: 999,
+      overflow: 'hidden',
+      marginBottom: 4,
+    },
+    turnFill: {
+      height: '100%',
+      backgroundColor: colors.warning,
+    },
+    persona: {
+      color: colors.textSecondary,
+      fontSize: 12,
+    },
+    personaValue: {
+      color: colors.textPrimary,
+      fontWeight: '700',
+    },
+    missionText: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+      lineHeight: 18,
+    },
+    criteria: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      lineHeight: 16,
+    },
+  });

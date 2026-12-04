@@ -20,12 +20,16 @@ import type { BaseAccent } from '../domain/types';
 import { logApiUsage } from '../db/repositories/usageRepo';
 import type { SqlDatabase } from '../db/types';
 import {
+  EXPLAIN_ANSWER_RESPONSE_SCHEMA,
+  ExplainAnswerZodSchema,
   HEALTH_CHECK_RESPONSE_SCHEMA,
   HealthCheckResponseZodSchema,
   PLACEMENT_SPEAKING_EVAL_RESPONSE_SCHEMA,
   PlacementSpeakingEvalZodSchema,
   REPHRASE_SIMPLER_RESPONSE_SCHEMA,
   RephraseSimplerZodSchema,
+  ROLEPLAY_TURN_RESPONSE_SCHEMA,
+  RoleplayTurnResponseZodSchema,
   SESSION_SUMMARY_RESPONSE_SCHEMA,
   SessionSummaryResponseZodSchema,
   SHADOWING_EVAL_RESPONSE_SCHEMA,
@@ -34,20 +38,29 @@ import {
   ShadowingPhraseZodSchema,
   SPEAKING_HINT_RESPONSE_SCHEMA,
   SpeakingHintZodSchema,
+  STORY_REFLECTION_RESPONSE_SCHEMA,
+  StoryReflectionResponseZodSchema,
   TUTOR_TURN_RESPONSE_SCHEMA,
   TutorTurnResponseZodSchema,
+  type ExplainAnswerResponse,
   type GeneratedSessionSummary,
   type HealthCheckResponse,
   type PlacementSpeakingEvalResponse,
   type RephraseSimplerResponse,
+  type RoleplayTurnResponse,
   type ShadowingEvalResponse,
   type ShadowingPhraseResponse,
   type SpeakingHintResponse,
+  type StoryReflectionResponse,
+  type TutorCorrection,
   type TutorTurnResponse,
 } from '../domain/tutorSchemas';
+import type { MiniStory } from '../domain/miniStories';
+import type { RoleplayScenario } from '../domain/roleplayScenarios';
 import type {
   ActiveSessionTurn,
   ApiCallType,
+  ApiKeyMode,
   ApiKeyTier,
   CEFRLevel,
   CurriculumUnit,
@@ -118,6 +131,7 @@ export interface GeminiClientLike {
       options?: {
         timeout_ms?: number;
         fetch_options?: { signal?: AbortSignal };
+        retry_config?: { strategy: 'none' };
       }
     ): Promise<InteractionTtsResponseLike>;
   };
@@ -162,19 +176,36 @@ export class GeminiRateLimitError extends Error {
 export interface GeminiServiceOptions {
   defaultModel?: GeminiModelId;
   requestTimeoutMs?: number;
+  ttsTimeoutMs?: number;
+  free429CooldownMs?: number;
+  keyMode?: ApiKeyMode;
+  allowPaidTts?: boolean;
   transientFallbackModel?: GeminiModelId | null;
   db?: SqlDatabase | null;
   keysProvider?: () => GeminiKeyPair;
   clientFactory?: GeminiClientFactory;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+const DEFAULT_TTS_TIMEOUT_MS = 10_000;
+const DEFAULT_FREE_429_COOLDOWN_MS = 10 * 60_000;
+
+const freeKeyCooldownUntil = new Map<string, number>();
+
+export function resetFreeKeyCooldownForTests(): void {
+  freeKeyCooldownUntil.clear();
+}
+
+const TRANSIENT_HTTP_STATUSES = [408, 502, 503, 504] as const;
 
 function defaultClientFactory(apiKey: string): GeminiClientLike {
   return new GoogleGenAI({
     vertexai: false,
     apiKey,
-    httpOptions: { apiVersion: 'v1beta' },
+    httpOptions: {
+      apiVersion: 'v1beta',
+      retryOptions: { attempts: 1 },
+    },
   }) as unknown as GeminiClientLike;
 }
 
@@ -240,17 +271,26 @@ export function isResourceExhausted429(error: unknown): boolean {
   return false;
 }
 
+function isTransientMessageText(raw: string): boolean {
+  const upper = raw.toUpperCase();
+  return (
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('ABORT') ||
+    upper.includes('CANCELED') ||
+    upper.includes('CANCELLED') ||
+    upper.includes('FETCH FAILED') ||
+    upper.includes('NETWORK REQUEST FAILED') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    /\b(408|502|503|504)\b/.test(raw)
+  );
+}
+
 export function isTransientUnavailableError(error: unknown): boolean {
   if (!error || isResourceExhausted429(error)) return false;
 
   if (typeof error === 'string') {
-    const upper = error.toUpperCase();
-    return (
-      upper.includes('UNAVAILABLE') ||
-      upper.includes('TIMEOUT') ||
-      upper.includes('ABORT') ||
-      /\b503\b/.test(error)
-    );
+    return isTransientMessageText(error);
   }
 
   if (typeof error !== 'object') return false;
@@ -269,7 +309,12 @@ export function isTransientUnavailableError(error: unknown): boolean {
       readNumericProp(candidate, 'status') ??
       readNumericProp(candidate, 'code') ??
       readNumericProp(candidate, 'statusCode');
-    if (statusNum === 503) {
+    if (
+      statusNum !== null &&
+      TRANSIENT_HTTP_STATUSES.includes(
+        statusNum as (typeof TRANSIENT_HTTP_STATUSES)[number]
+      )
+    ) {
       return true;
     }
 
@@ -283,23 +328,54 @@ export function isTransientUnavailableError(error: unknown): boolean {
       readStringProp(candidate, 'code') ??
       ''
     ).toUpperCase();
-    if (statusStr === 'UNAVAILABLE' || statusStr === '503') {
+    if (
+      statusStr === 'UNAVAILABLE' ||
+      statusStr === 'DEADLINE_EXCEEDED' ||
+      statusStr === '408' ||
+      statusStr === '502' ||
+      statusStr === '503' ||
+      statusStr === '504'
+    ) {
       return true;
     }
 
     const message = readStringProp(candidate, 'message') ?? '';
-    const upperMsg = message.toUpperCase();
-    if (
-      upperMsg.includes('UNAVAILABLE') ||
-      /\b503\b/.test(message) ||
-      upperMsg.includes('TIMEOUT') ||
-      upperMsg.includes('ABORTED')
-    ) {
+    if (message && isTransientMessageText(message)) {
       return true;
     }
   }
 
   return false;
+}
+
+function normalizeTransientErrorMessage(
+  err: unknown,
+  timedOut: boolean,
+  timeoutMs: number
+): Error {
+  if (timedOut) {
+    const timeoutErr = new Error(
+      `La respuesta de Gemini tardó más de ${Math.round(timeoutMs / 1000)}s y se canceló automáticamente. Vuelve a intentarlo.`
+    );
+    timeoutErr.name = 'TimeoutError';
+    return timeoutErr;
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const lower = rawMessage.toLowerCase();
+  if (
+    lower.includes('fetch request has been canceled') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network request failed')
+  ) {
+    const netErr = new Error(
+      'La conexión con Gemini se interrumpió o tardó demasiado. Comprueba tu señal y vuelve a intentarlo.'
+    );
+    netErr.name = 'NetworkError';
+    return netErr;
+  }
+
+  return err instanceof Error ? err : new Error(rawMessage);
 }
 
 function createTimeoutController(timeoutMs: number): {
@@ -393,6 +469,10 @@ export class GeminiService {
   private readonly defaultModel: GeminiModelId;
   private readonly defaultTtsModel: GeminiTtsModelId;
   private readonly requestTimeoutMs: number;
+  private readonly ttsTimeoutMs: number;
+  private readonly free429CooldownMs: number;
+  private readonly keyMode: ApiKeyMode;
+  private readonly allowPaidTts: boolean;
   private readonly transientFallbackModel: GeminiModelId | null;
   private readonly db: SqlDatabase | null;
   private readonly keysProvider: () => GeminiKeyPair;
@@ -403,6 +483,11 @@ export class GeminiService {
     this.defaultTtsModel = DEFAULT_GEMINI_TTS_MODEL;
     this.requestTimeoutMs =
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.ttsTimeoutMs = options.ttsTimeoutMs ?? DEFAULT_TTS_TIMEOUT_MS;
+    this.free429CooldownMs =
+      options.free429CooldownMs ?? DEFAULT_FREE_429_COOLDOWN_MS;
+    this.keyMode = options.keyMode ?? 'free_first';
+    this.allowPaidTts = options.allowPaidTts ?? true;
     this.transientFallbackModel =
       options.transientFallbackModel === undefined
         ? 'gemini-3.5-flash-lite'
@@ -414,29 +499,117 @@ export class GeminiService {
 
   private async invokeWithKeyFallback<TResponse>(
     keys: GeminiKeyPair,
-    invoker: (client: GeminiClientLike, signal: AbortSignal) => Promise<TResponse>
+    invoker: (client: GeminiClientLike, signal: AbortSignal) => Promise<TResponse>,
+    callOpts?: { timeoutMs?: number; allowPaid?: boolean; keyMode?: ApiKeyMode }
   ): Promise<{ rawResponse: TResponse; keyTier: ApiKeyTier }> {
+    const timeoutMs = callOpts?.timeoutMs ?? this.requestTimeoutMs;
+    const allowPaid = callOpts?.allowPaid ?? true;
+    const effectiveMode = callOpts?.keyMode ?? this.keyMode;
+
     const invokeWithKey = async (apiKey: string) => {
-      const timeout = createTimeoutController(this.requestTimeoutMs);
+      const timeout = createTimeoutController(timeoutMs);
       try {
         const client = this.clientFactory(apiKey);
         return await invoker(client, timeout.signal);
+      } catch (err) {
+        if (timeout.signal.aborted) {
+          throw normalizeTransientErrorMessage(err, true, timeoutMs);
+        }
+        throw err;
       } finally {
         timeout.cleanup();
       }
     };
 
-    try {
+    const callPaidOrThrow = async (): Promise<{
+      rawResponse: TResponse;
+      keyTier: ApiKeyTier;
+    }> => {
+      if (!keys.paidKey) {
+        throw new Error(
+          'No hay GEMINI_API_KEY_PAID configurada en Ajustes → Claves API.'
+        );
+      }
+      if (!allowPaid) {
+        throw new GeminiRateLimitError(
+          'El uso de clave Paid para Voz IA está desactivado en Ajustes. Usando voz local gratuita.',
+          false
+        );
+      }
+      try {
+        const rawResponse = await invokeWithKey(keys.paidKey);
+        return { rawResponse, keyTier: 'paid' };
+      } catch (paidError) {
+        if (isResourceExhausted429(paidError)) {
+          throw new GeminiRateLimitError(
+            'GEMINI_API_KEY_PAID devolvió HTTP 429 (RESOURCE_EXHAUSTED).',
+            true
+          );
+        }
+        throw paidError;
+      }
+    };
+
+    if (effectiveMode === 'free_only') {
+      if (!keys.freeKey) {
+        throw new Error(
+          'Modo "Solo Free" activo pero no hay GEMINI_API_KEY_FREE configurada.'
+        );
+      }
       const rawResponse = await invokeWithKey(keys.freeKey);
+      return { rawResponse, keyTier: 'free' };
+    }
+
+    if (effectiveMode === 'paid_only' || (!keys.freeKey && keys.paidKey)) {
+      return callPaidOrThrow();
+    }
+
+    if (!keys.freeKey) {
+      throw new Error(
+        'No hay ninguna clave API de Gemini configurada en Ajustes → Claves API.'
+      );
+    }
+
+    const freeKey = keys.freeKey;
+    const now = Date.now();
+    const cooldownUntil = freeKeyCooldownUntil.get(freeKey) ?? 0;
+
+    if (cooldownUntil > now) {
+      if (keys.paidKey) {
+        if (!allowPaid) {
+          throw new GeminiRateLimitError(
+            'Cuota gratuita en enfriamiento (429) y Voz IA de pago desactivada en Ajustes. Usando voz local gratuita.',
+            false
+          );
+        }
+        return callPaidOrThrow();
+      }
+      freeKeyCooldownUntil.delete(freeKey);
+    }
+
+    try {
+      const rawResponse = await invokeWithKey(freeKey);
+      freeKeyCooldownUntil.delete(freeKey);
       return { rawResponse, keyTier: 'free' };
     } catch (freeError) {
       if (!isResourceExhausted429(freeError)) {
         throw freeError;
       }
 
+      if (this.free429CooldownMs > 0) {
+        freeKeyCooldownUntil.set(freeKey, Date.now() + this.free429CooldownMs);
+      }
+
       if (!keys.paidKey) {
         throw new GeminiRateLimitError(
           'Se agotó la cuota gratuita (HTTP 429 RESOURCE_EXHAUSTED) y no hay GEMINI_API_KEY_PAID configurada.',
+          false
+        );
+      }
+
+      if (!allowPaid) {
+        throw new GeminiRateLimitError(
+          'Cuota gratuita agotada (HTTP 429) y Voz IA de pago desactivada en Ajustes. Usando voz local gratuita.',
           false
         );
       }
@@ -501,7 +674,7 @@ export class GeminiService {
   }): Promise<GeminiCallResult<T>> {
     const requestedModel = params.model ?? this.defaultModel;
     const keys = this.keysProvider();
-    const maxOutputTokens = params.maxOutputTokens ?? 1024;
+    const maxOutputTokens = params.maxOutputTokens ?? 1450;
 
     let servedModel: GeminiModelId = requestedModel;
     let outcome: {
@@ -519,21 +692,33 @@ export class GeminiService {
         keys,
       });
     } catch (err) {
-      if (
-        requestedModel === 'gemini-3.8-flash' &&
-        this.transientFallbackModel &&
-        this.transientFallbackModel !== requestedModel &&
-        isTransientUnavailableError(err)
-      ) {
-        servedModel = this.transientFallbackModel;
-        outcome = await this.callModelWithKeyFallback({
-          model: servedModel,
-          contents: params.contents,
-          systemInstruction: params.systemInstruction,
-          responseSchema: params.responseSchema,
-          maxOutputTokens,
-          keys,
-        });
+      if (isTransientUnavailableError(err)) {
+        const fallbackModel =
+          requestedModel === 'gemini-3.8-flash' &&
+          this.transientFallbackModel &&
+          this.transientFallbackModel !== requestedModel
+            ? this.transientFallbackModel
+            : requestedModel;
+        servedModel = fallbackModel;
+        try {
+          outcome = await this.callModelWithKeyFallback({
+            model: servedModel,
+            contents: params.contents,
+            systemInstruction: params.systemInstruction,
+            responseSchema: params.responseSchema,
+            maxOutputTokens,
+            keys,
+          });
+        } catch (retryErr) {
+          if (isTransientUnavailableError(retryErr)) {
+            throw normalizeTransientErrorMessage(
+              retryErr,
+              retryErr instanceof Error && retryErr.name === 'TimeoutError',
+              this.requestTimeoutMs
+            );
+          }
+          throw retryErr;
+        }
       } else {
         throw err;
       }
@@ -590,13 +775,16 @@ export class GeminiService {
   ): Promise<GeminiCallResult<TutorTurnResponse>> {
     const systemInstruction = buildTutorSystemInstruction(packet);
     const isChallenge = packet.unidad_en_curso.challenge_mode;
+    const isReview = packet.modo_practica === 'unit_review';
     const prompt = [
       'Start the voice session automatically now.',
       'Greet the student naturally in English according to nivel_actual and base_accent.',
       'Propose 3 authentic multi-word native conversational chunks/collocations in "session_chunks" (never isolated words) suited to unidad_en_curso and nivel_actual.',
-      isChallenge
-        ? 'CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.'
-        : 'Briefly reference resumen_ultima_sesion or steer naturally toward one hidden target in errores_objetivo_silenciosos_mistake_bank WITHOUT announcing it explicitly, and ask an inviting opening question centered on unidad_en_curso.',
+      isReview
+        ? `GUIDED REVIEW MODE (${packet.unidad_en_curso.id}, level ${packet.nivel_actual}): Start Turn 1 of a ${packet.review_state?.min_turns ?? 5}-${packet.review_state?.max_turns ?? 6} turn review session strictly calibrated to level ${packet.nivel_actual} (NOT a single-question recap). Briefly welcome the student back to "${packet.unidad_en_curso.title}" and ask Question 1 covering its core grammar/vocabulary.`
+        : isChallenge
+          ? 'CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.'
+          : 'Briefly reference resumen_ultima_sesion or steer naturally toward one hidden target in errores_objetivo_silenciosos_mistake_bank WITHOUT announcing it explicitly, and ask an inviting opening question centered on unidad_en_curso.',
       'Choose a warm "tutor_emotion" (usually "happy", "encouraging", or "playful").',
       'For this greeting turn: set transcription_user="", has_errors=false, corrections=[], pronunciation_feedback="", pronunciation_tip=null, uk_difference=null, turn_8_mini_summary=null, chunks_used_correctly=[], drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
     ].join(' ');
@@ -608,7 +796,7 @@ export class GeminiService {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       responseSchema: TUTOR_TURN_RESPONSE_SCHEMA,
       zodSchema: TutorTurnResponseZodSchema,
-      maxOutputTokens: 850,
+      maxOutputTokens: 1200,
     });
   }
 
@@ -646,7 +834,7 @@ export class GeminiService {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       responseSchema: TUTOR_TURN_RESPONSE_SCHEMA,
       zodSchema: TutorTurnResponseZodSchema,
-      maxOutputTokens: 650,
+      maxOutputTokens: 1100,
     });
   }
 
@@ -694,6 +882,19 @@ export class GeminiService {
       cues.push(
         `[PIMSLEUR ACTIVE ORAL RECALL · Turno ${dTurn}/${dMax}]: Evalúa si el alumno produjo la estructura corregida de memoria ("drill_turn_passed": true/false y añade focus_mistake.id en "resolved_mistake_ids" si acertó). Si el turno < ${dMax}, plantea de inmediato una nueva situación rápida cotidiana sin revelar previamente la respuesta escrita.`
       );
+    } else if (enrichedPacket.modo_practica === 'unit_review') {
+      const rTurn = enrichedPacket.review_state?.current_turn ?? turnInWindow;
+      const rMin = enrichedPacket.review_state?.min_turns ?? 5;
+      const rMax = enrichedPacket.review_state?.max_turns ?? 6;
+      if (rTurn < rMax) {
+        cues.push(
+          `[REPASO GUIADO · Unidad ${enrichedPacket.unidad_en_curso.id} · Nivel ${enrichedPacket.nivel_actual} · Turno ${rTurn}/${rMax}]: NO cierres aún el repaso. Ajusta el vocabulario estrictamente a ${enrichedPacket.nivel_actual} y plantea otra pregunta práctica distinta sobre "${enrichedPacket.unidad_en_curso.grammar_focus}" / vocabulario "${enrichedPacket.unidad_en_curso.vocabulary_target.slice(0, 4).join(', ')}" / escenario "${enrichedPacket.unidad_en_curso.speaking_scenario}" (quedan al menos ${Math.max(1, rMin - rTurn)} preguntas antes de cerrar). Pon unit_progress_delta=0.`
+        );
+      } else {
+        cues.push(
+          `[REPASO GUIADO · Unidad ${enrichedPacket.unidad_en_curso.id} · Nivel ${enrichedPacket.nivel_actual} · Turno final ${rTurn}/${rMax}]: Evalúa esta respuesta, incluye un breve balance en "turn_8_mini_summary" y pregunta al alumno si desea practicar otra ronda o volver a su unidad actual. Pon unit_progress_delta=0.`
+        );
+      }
     } else if (enrichedPacket.unidad_en_curso.challenge_mode) {
       const rpTurn = enrichedPacket.roleplay_state?.current_turn ?? turnInWindow;
       const rpMax = enrichedPacket.roleplay_state?.max_turns ?? 8;
@@ -726,7 +927,7 @@ export class GeminiService {
       contents,
       responseSchema: TUTOR_TURN_RESPONSE_SCHEMA,
       zodSchema: TutorTurnResponseZodSchema,
-      maxOutputTokens: 1100,
+      maxOutputTokens: 1450,
       audioDurationMs: params.audio?.durationMs ?? 0,
     });
   }
@@ -933,6 +1134,218 @@ export class GeminiService {
     });
   }
 
+  private buildScenarioRoleplaySystemInstruction(params: {
+    scenario: RoleplayScenario;
+    cefrLevel: CEFRLevel;
+    extraInstructions?: string;
+  }): string {
+    const { scenario, cefrLevel } = params;
+    const vocabList = scenario.keyVocab
+      .map((v) => `${v.word} (${v.translationEs})`)
+      .join(', ');
+
+    return [
+      scenario.character.personalityPromptEn,
+      `SCENARIO SETTING: ${scenario.openingContextEn}`,
+      `LEARNER MISSION (ES): ${scenario.userGoalEs}`,
+      `CHARACTER ACCENT: ${scenario.character.accent} · HUMOR STYLE: ${scenario.character.humorStyleEs}`,
+      `LEARNER CEFR LEVEL: ${cefrLevel}. Match clarity and idioms naturally to ${cefrLevel} while sounding casual, relaxed, witty, and genuinely human (never robotic or textbook-stiff).`,
+      `SCENARIO VOCABULARY TARGET: ${vocabList}`,
+      '',
+      'STRICT RULES:',
+      '1. Stay 100% in character inside "bot_reply_en" (2-4 relaxed spoken sentences with gentle humor when natural). Never lecture about grammar inside "bot_reply_en".',
+      '2. In "bot_reply_es_hint", write the complete faithful Spanish translation of EVERY sentence in "bot_reply_en".',
+      '3. In "vocab_highlights", return up to 6 key English words or expressions from SCENARIO VOCABULARY TARGET (or super useful conversational idioms) that appear VERBATIM inside your "bot_reply_en", with natural Spanish translation.',
+      '4. If the learner sent audio, transcribe it verbatim in "transcription_user".',
+      '5. For any grammar, vocabulary, or phrasing errors in "transcription_user": set "has_errors"=true and fill "word_corrections" with the EXACT wrong word(s)/substring inside "transcription_user" ("wrong"), how it should be said naturally ("right"), and a concise Spanish "explanation_es" — so the UI can underline the exact wrong words directly inside the learner bubble.',
+      '6. Advance "mission_progress" realistically from 0 to 100 across up to 6 turns. Set "mission_completed"=true when the learner solves the mission naturally or reaches the final turn, and fill "completion_feedback_es" in Spanish.',
+      params.extraInstructions?.trim()
+        ? `EXTRA USER PREFERENCES: ${params.extraInstructions.trim()}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  async startScenarioRoleplay(params: {
+    scenario: RoleplayScenario;
+    cefrLevel: CEFRLevel;
+    extraInstructions?: string;
+    modelOverride?: GeminiModelId;
+  }): Promise<GeminiCallResult<RoleplayTurnResponse>> {
+    const systemInstruction = this.buildScenarioRoleplaySystemInstruction({
+      scenario: params.scenario,
+      cefrLevel: params.cefrLevel,
+      extraInstructions: params.extraInstructions,
+    });
+    const prompt = [
+      `Start Turn 1/${params.scenario.maxTurns} of the interactive roleplay as ${params.scenario.character.name}.`,
+      'Greet the learner in character with relaxed humor, set the scene, include 2-3 words from SCENARIO VOCABULARY TARGET naturally in "bot_reply_en" (and list them in "vocab_highlights"), and end with an engaging opening line.',
+      'Set transcription_user="", has_errors=false, word_corrections=[], corrections=[], mission_progress=10, mission_completed=false, completion_feedback_es=null.',
+    ].join(' ');
+
+    return this.executeWithFallback({
+      callType: 'tutor_greeting',
+      model: params.modelOverride,
+      systemInstruction,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      responseSchema: ROLEPLAY_TURN_RESPONSE_SCHEMA,
+      zodSchema: RoleplayTurnResponseZodSchema,
+      maxOutputTokens: 1200,
+    });
+  }
+
+  async sendScenarioRoleplayTurn(params: {
+    scenario: RoleplayScenario;
+    cefrLevel: CEFRLevel;
+    history: ReadonlyArray<{ role: 'user' | 'bot'; text: string }>;
+    turnNumber: number;
+    text?: string;
+    audio?: {
+      base64: string;
+      mimeType: SupportedAudioMimeType;
+      durationMs?: number;
+    };
+    extraInstructions?: string;
+    modelOverride?: GeminiModelId;
+  }): Promise<GeminiCallResult<RoleplayTurnResponse>> {
+    const systemInstruction = this.buildScenarioRoleplaySystemInstruction({
+      scenario: params.scenario,
+      cefrLevel: params.cefrLevel,
+      extraInstructions: params.extraInstructions,
+    });
+
+    const mappedHistory: ActiveSessionTurn[] = params.history
+      .slice(-10)
+      .map((item, idx) => ({
+        id: idx + 1,
+        session_uid: `rp_${params.scenario.id}`,
+        turn_index: idx + 1,
+        role: item.role === 'user' ? 'user' : 'tutor',
+        text_content: item.text,
+        tutor_es_hint: null,
+        pronunciation_feedback: null,
+        corrections_json: null,
+        created_at: '',
+      }));
+
+    const isFinalTurn = params.turnNumber >= params.scenario.maxTurns;
+    const contextCue = isFinalTurn
+      ? `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns} — FINAL TURN]: React in character, wrap up the scene smoothly with humor, set mission_progress=100, mission_completed=true, and write a warm personalized summary in completion_feedback_es.`
+      : `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns}]: React dynamically in character, include scenario vocabulary inside bot_reply_en + vocab_highlights, highlight exact wrong substrings of transcription_user in word_corrections, and update mission_progress (target ~${Math.min(90, params.turnNumber * 16)}).`;
+
+    const contents = buildSlidingWindowContents(mappedHistory, {
+      text: params.text,
+      audio: params.audio,
+      contextCue,
+    });
+
+    return this.executeWithFallback({
+      callType: 'tutor_turn',
+      model: params.modelOverride,
+      systemInstruction,
+      contents,
+      responseSchema: ROLEPLAY_TURN_RESPONSE_SCHEMA,
+      zodSchema: RoleplayTurnResponseZodSchema,
+      maxOutputTokens: 1450,
+      audioDurationMs: params.audio?.durationMs ?? 0,
+    });
+  }
+
+  async explainUserAnswer(params: {
+    userMessageEn: string;
+    previousBotMessageEn?: string;
+    contextLabel: string;
+    cefrLevel: CEFRLevel;
+    existingCorrections?: readonly TutorCorrection[];
+    modelOverride?: GeminiModelId;
+  }): Promise<GeminiCallResult<ExplainAnswerResponse>> {
+    const corrSummary =
+      params.existingCorrections && params.existingCorrections.length > 0
+        ? `Previous detected errors: ${params.existingCorrections
+            .map((c) => `"${c.original}" -> "${c.corrected}"`)
+            .join('; ')}`
+        : 'None pre-logged.';
+
+    const prompt = [
+      'You are an encouraging, clear Spanish-speaking English coach explaining ONE specific learner message.',
+      `Context: ${params.contextLabel} · Learner CEFR: ${params.cefrLevel}.`,
+      params.previousBotMessageEn
+        ? `Prompt the learner was replying to: "${params.previousBotMessageEn}"`
+        : '',
+      `Learner reply: "${params.userMessageEn}"`,
+      corrSummary,
+      '',
+      'Return JSON explaining in clear, friendly Spanish:',
+      '- verdict_badge: "natural" (sounds completely natural), "almost" (understandable with small tweaks), or "needs_fix" (clear grammar/vocabulary mistake).',
+      '- summary_es: why it works or what sounded unnatural (2-3 clear sentences in Spanish).',
+      '- natural_version_en: how a native speaker would express this exact thought naturally.',
+      '- breakdown: up to 4 phrase-by-phrase comparisons ({ phrase, better_way, reason_es }).',
+      '- tip_es: one memorable rule or takeaway in Spanish.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return this.executeWithFallback({
+      callType: 'tutor_turn',
+      model: params.modelOverride,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      responseSchema: EXPLAIN_ANSWER_RESPONSE_SCHEMA,
+      zodSchema: ExplainAnswerZodSchema,
+      maxOutputTokens: 800,
+    });
+  }
+
+  async evaluateStoryReflection(params: {
+    story: MiniStory;
+    cefrLevel: CEFRLevel;
+    text?: string;
+    audio?: {
+      base64: string;
+      mimeType: SupportedAudioMimeType;
+      durationMs?: number;
+    };
+    extraInstructions?: string;
+    modelOverride?: GeminiModelId;
+  }): Promise<GeminiCallResult<StoryReflectionResponse>> {
+    const promptHeader = [
+      'You are Maya, a warm, relaxed English tutor reacting to a learner who just finished a funny mini-story.',
+      `Story: "${params.story.titleEn}" (${params.story.cefrLevel}). Summary hint: ${params.story.teaserEs}`,
+      `Question asked: "${params.story.reflectionPromptEn}"`,
+      `Learner CEFR Level: ${params.cefrLevel}.`,
+      params.extraInstructions?.trim()
+        ? `User preferences: ${params.extraInstructions.trim()}`
+        : '',
+      'Rules:',
+      '1. If audio is present, transcribe it verbatim in transcription_user; if text is given, copy it to transcription_user.',
+      '2. Reply warmly with light humor in 2-3 natural English sentences ("reply_en") and put its complete Spanish translation in "reply_es".',
+      '3. Mark up to 4 useful words/phrases from "reply_en" in "vocab_highlights" and any wrong substrings from "transcription_user" in "word_corrections".',
+      params.text ? `Learner written answer: "${params.text}"` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const parts: Part[] = [{ text: promptHeader }];
+    if (params.audio) {
+      parts.push({
+        inlineData: {
+          mimeType: params.audio.mimeType,
+          data: params.audio.base64,
+        },
+      });
+    }
+
+    return this.executeWithFallback({
+      callType: 'tutor_turn',
+      model: params.modelOverride,
+      contents: [{ role: 'user', parts }],
+      responseSchema: STORY_REFLECTION_RESPONSE_SCHEMA,
+      zodSchema: StoryReflectionResponseZodSchema,
+      maxOutputTokens: 900,
+      audioDurationMs: params.audio?.durationMs ?? 0,
+    });
+  }
+
   async synthesizeSpeech(params: {
     text: string;
     voiceName?: string;
@@ -959,51 +1372,59 @@ export class GeminiService {
       : accentLabel;
 
     const invokeTts = async (targetModel: GeminiTtsModelId) => {
-      return this.invokeWithKeyFallback(keys, async (client, signal) => {
-        if (!client.interactions?.create) {
-          throw new Error(
-            'El cliente @google/genai actual no expone interactions.create para Gemini TTS.'
-          );
-        }
-        return await client.interactions.create(
-          {
-            model: targetModel,
-            input: [
-              {
-                type: 'user_input',
-                content: [
+      return this.invokeWithKeyFallback(
+        keys,
+        async (client, signal) => {
+          if (!client.interactions?.create) {
+            throw new Error(
+              'El cliente @google/genai actual no expone interactions.create para Gemini TTS.'
+            );
+          }
+          return await client.interactions.create(
+            {
+              model: targetModel,
+              input: [
+                {
+                  type: 'user_input',
+                  content: [
+                    {
+                      type: 'text',
+                      text: cleaned,
+                      annotations: [
+                        {
+                          type: 'speech_metadata',
+                          style,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+              response_format: {
+                type: 'audio',
+                mime_type: 'audio/wav',
+              },
+              generation_config: {
+                speech_config: [
                   {
-                    type: 'text',
-                    text: cleaned,
-                    annotations: [
-                      {
-                        type: 'speech_metadata',
-                        style,
-                      },
-                    ],
+                    voice: voiceName,
+                    language: baseAccent,
                   },
                 ],
               },
-            ],
-            response_format: {
-              type: 'audio',
-              mime_type: 'audio/wav',
             },
-            generation_config: {
-              speech_config: [
-                {
-                  voice: voiceName,
-                  language: baseAccent,
-                },
-              ],
-            },
-          },
-          {
-            timeout_ms: this.requestTimeoutMs,
-            fetch_options: { signal },
-          }
-        );
-      });
+            {
+              timeout_ms: this.ttsTimeoutMs,
+              fetch_options: { signal },
+              retry_config: { strategy: 'none' },
+            }
+          );
+        },
+        {
+          timeoutMs: this.ttsTimeoutMs,
+          allowPaid: this.allowPaidTts,
+        }
+      );
     };
 
     let servedModel: GeminiTtsModelId = requestedModel;
@@ -1020,7 +1441,24 @@ export class GeminiService {
         isTransientUnavailableError(err)
       ) {
         servedModel = 'gemini-3.8-flash-lite-tts';
-        outcome = await invokeTts(servedModel);
+        try {
+          outcome = await invokeTts(servedModel);
+        } catch (retryErr) {
+          if (isTransientUnavailableError(retryErr)) {
+            throw normalizeTransientErrorMessage(
+              retryErr,
+              retryErr instanceof Error && retryErr.name === 'TimeoutError',
+              this.ttsTimeoutMs
+            );
+          }
+          throw retryErr;
+        }
+      } else if (isTransientUnavailableError(err)) {
+        throw normalizeTransientErrorMessage(
+          err,
+          err instanceof Error && err.name === 'TimeoutError',
+          this.ttsTimeoutMs
+        );
       } else {
         throw err;
       }

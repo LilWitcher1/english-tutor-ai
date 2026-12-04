@@ -91,6 +91,12 @@ function defaultNativeAdapter(): AudioRecorderNativeAdapter {
   return {
     async requestPermission(): Promise<boolean> {
       const audioMod = getAudioMod();
+      if (typeof audioMod.getRecordingPermissionsAsync === 'function') {
+        const current = await audioMod.getRecordingPermissionsAsync();
+        if (current.granted) {
+          return true;
+        }
+      }
       const res = await audioMod.requestRecordingPermissionsAsync();
       return Boolean(res.granted);
     },

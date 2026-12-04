@@ -13,7 +13,7 @@ import { useDb } from '../../src/db/DbProvider';
 import { getAllMistakes } from '../../src/db/repositories/mistakeRepo';
 import { SRS_RESOLVE_CONSECUTIVE_TARGET } from '../../src/services/srsService';
 import type { MistakeCategory, MistakeRecord } from '../../src/domain/types';
-import { COLORS } from '../../src/theme/colors';
+import { useAppTheme, useThemedStyles, type ThemeColors } from '../../src/theme/colors';
 
 type StatusFilter = 'due' | 'active' | 'resolved' | 'all';
 type CategoryFilter = 'all' | MistakeCategory;
@@ -44,6 +44,8 @@ function formatCategoryEs(category: MistakeCategory): string {
 }
 
 export default function MistakesScreen() {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const router = useRouter();
   const { db, mistakeCounts } = useDb();
   const [mistakes, setMistakes] = useState<MistakeRecord[]>([]);
@@ -161,7 +163,7 @@ export default function MistakesScreen() {
             <Ionicons
               name="checkmark-done-circle-outline"
               size={44}
-              color={COLORS.success}
+              color={colors.success}
             />
             <Text style={styles.emptyTitle}>
               {mistakes.length === 0
@@ -206,10 +208,10 @@ export default function MistakesScreen() {
                           styles.stateBadgeText,
                           {
                             color: item.resolved
-                              ? COLORS.success
+                              ? colors.success
                               : isDue
-                                ? COLORS.warning
-                                : COLORS.accent,
+                                ? colors.warning
+                                : colors.accentText,
                           },
                         ]}
                       >
@@ -242,7 +244,7 @@ export default function MistakesScreen() {
                   style={styles.drillBtn}
                   onPress={() => handlePracticeMistake(item.id)}
                 >
-                  <Ionicons name="mic-outline" size={16} color={COLORS.bg} />
+                  <Ionicons name="mic-outline" size={16} color={colors.onAccent} />
                   <Text style={styles.drillBtnText}>
                     Practicar este error ahora (Recuerdo oral)
                   </Text>
@@ -256,27 +258,28 @@ export default function MistakesScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
   },
   header: {
     paddingHorizontal: 16,
     paddingTop: 12,
     paddingBottom: 10,
-    backgroundColor: COLORS.card,
-    borderBottomColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderBottomColor: colors.border,
     borderBottomWidth: 1,
     gap: 8,
   },
   title: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 22,
     fontWeight: '800',
   },
   subtitle: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
   },
   filterRow: {
@@ -284,39 +287,39 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
   },
   filterPill: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 5,
   },
   filterPillActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   categoryPill: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 4,
   },
   categoryPillActive: {
-    backgroundColor: COLORS.warningSoft,
-    borderColor: COLORS.warning,
+    backgroundColor: colors.warningSoft,
+    borderColor: colors.warning,
   },
   filterText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '700',
   },
   filterTextActive: {
-    color: COLORS.accent,
+    color: colors.accent,
   },
   categoryTextActive: {
-    color: COLORS.warning,
+    color: colors.warning,
   },
   container: {
     padding: 16,
@@ -324,8 +327,8 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
   },
   emptyCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 16,
     padding: 24,
@@ -334,19 +337,19 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   emptyTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 16,
     fontWeight: '700',
   },
   emptyBody: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     textAlign: 'center',
     lineHeight: 19,
   },
   card: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 14,
     padding: 14,
@@ -359,7 +362,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   category: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 11,
     fontWeight: '800',
   },
@@ -369,8 +372,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   seenBadge: {
-    color: COLORS.textSecondary,
-    backgroundColor: COLORS.bg,
+    color: colors.textSecondary,
+    backgroundColor: colors.bg,
     fontSize: 11,
     fontWeight: '700',
     paddingHorizontal: 8,
@@ -383,44 +386,44 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   stateResolved: {
-    backgroundColor: COLORS.successSoft,
+    backgroundColor: colors.successSoft,
   },
   stateDue: {
-    backgroundColor: COLORS.warningSoft,
+    backgroundColor: colors.warningSoft,
   },
   stateActive: {
-    backgroundColor: COLORS.accentSoft,
+    backgroundColor: colors.accentSoft,
   },
   stateBadgeText: {
     fontSize: 11,
     fontWeight: '700',
   },
   wrong: {
-    color: COLORS.danger,
+    color: colors.danger,
     fontSize: 14,
   },
   right: {
-    color: COLORS.success,
+    color: colors.success,
     fontSize: 14,
     fontWeight: '700',
   },
   native: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 13,
   },
   expl: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 18,
   },
   srsMetaRow: {
-    borderTopColor: COLORS.border,
+    borderTopColor: colors.border,
     borderTopWidth: 1,
     paddingTop: 6,
     marginTop: 2,
   },
   srsMetaText: {
-    color: COLORS.textMuted,
+    color: colors.textMuted,
     fontSize: 11,
     fontWeight: '600',
   },
@@ -429,13 +432,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 10,
     paddingVertical: 10,
     marginTop: 4,
   },
   drillBtnText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 13,
     fontWeight: '800',
   },

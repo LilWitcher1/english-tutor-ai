@@ -92,6 +92,7 @@ export interface AudioPlayerLike {
 }
 
 export interface TtsCacheStorageLike {
+  getFileUriForKey?(fileKey: string): string;
   writeWavBase64(fileKey: string, base64Wav: string): Promise<string>;
   exists(fileUri: string): boolean;
   deleteFile(fileUri: string): void;
@@ -139,6 +140,8 @@ export interface SpeakTutorOptions {
   localVoiceId?: string | null;
   /** Backwards-compatible alias for localVoiceId */
   voiceId?: string | null;
+  preferredGender?: 'F' | 'M';
+  pitch?: number;
   ttsModel?: GeminiTtsModelId;
   geminiService?: GeminiTtsSynthesizer | null;
   onStart?: () => void;
@@ -147,7 +150,7 @@ export interface SpeakTutorOptions {
   onEngineUsed?: (info: SpeakEngineInfo) => void;
 }
 
-const MAX_CACHED_FILES = 3;
+const MAX_CACHED_FILES = 60;
 const cachedAudioMap = new Map<string, CachedTtsAudio>();
 let lastCachedKey: string | null = null;
 let activeAudioPlayer: AudioPlayerLike | null = null;
@@ -242,15 +245,26 @@ async function defaultSetPlaybackAudioMode(): Promise<void> {
   });
 }
 
+function buildSafeCacheFileName(fileKey: string): string {
+  return `tts_${fileKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.wav`;
+}
+
 function defaultCacheStorage(): TtsCacheStorageLike {
   return {
+    getFileUriForKey(fileKey: string): string {
+      const fsMod = getExpoFileSystemModule();
+      if (!fsMod) return '';
+      return new fsMod.File(fsMod.Paths.cache, buildSafeCacheFileName(fileKey)).uri;
+    },
     async writeWavBase64(fileKey: string, base64Wav: string): Promise<string> {
       const fsMod = getExpoFileSystemModule();
       if (!fsMod) {
         throw new Error('expo-file-system no disponible fuera de React Native.');
       }
-      const safeName = `tts_${fileKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.wav`;
-      const target = new fsMod.File(fsMod.Paths.cache, safeName);
+      const target = new fsMod.File(
+        fsMod.Paths.cache,
+        buildSafeCacheFileName(fileKey)
+      );
       if (target.exists) {
         target.delete();
       }
@@ -308,7 +322,57 @@ function normalizeLocaleTag(locale: string): string {
   return locale.replace('_', '-').toLowerCase().trim();
 }
 
-function scoreLocalVoice(voice: Voice, preferredLangNorm: string): number {
+const FEMALE_VOICE_HINTS = [
+  'female',
+  'woman',
+  'af_',
+  'bf_',
+  'aria',
+  'jenny',
+  'ava',
+  'emma',
+  'samantha',
+  'karen',
+  'serena',
+  'libby',
+  'sonia',
+  'bella',
+  'heart',
+  'nicole',
+  'isabella',
+  'kore',
+  'aoede',
+  'tpf',
+  'sfg',
+  'iol',
+];
+
+const MALE_VOICE_HINTS = [
+  'male',
+  'man',
+  'am_',
+  'bm_',
+  'guy',
+  'andrew',
+  'brian',
+  'ryan',
+  'daniel',
+  'oliver',
+  'george',
+  'lewis',
+  'michael',
+  'fenrir',
+  'charon',
+  'puck',
+  'iom',
+  'tpd',
+];
+
+function scoreLocalVoice(
+  voice: Voice,
+  preferredLangNorm: string,
+  preferredGender?: 'F' | 'M'
+): number {
   const langNorm = normalizeLocaleTag(voice.language);
   if (!langNorm.startsWith('en')) {
     return -1000;
@@ -330,6 +394,14 @@ function scoreLocalVoice(voice: Voice, preferredLangNorm: string): number {
   }
 
   const hay = `${voice.identifier} ${voice.name}`.toLowerCase();
+  if (
+    hay.includes('bookfusion') ||
+    hay.includes('sherpa') ||
+    hay.includes('kokoro') ||
+    hay.includes('piper')
+  ) {
+    score += 45;
+  }
   if (hay.includes('-local') || hay.includes('local')) {
     score += 18;
   }
@@ -346,13 +418,22 @@ function scoreLocalVoice(voice: Voice, preferredLangNorm: string): number {
     score -= 8;
   }
 
+  if (preferredGender === 'F') {
+    if (FEMALE_VOICE_HINTS.some((h) => hay.includes(h))) score += 55;
+    if (MALE_VOICE_HINTS.some((h) => hay.includes(h))) score -= 25;
+  } else if (preferredGender === 'M') {
+    if (MALE_VOICE_HINTS.some((h) => hay.includes(h))) score += 55;
+    if (FEMALE_VOICE_HINTS.some((h) => hay.includes(h))) score -= 25;
+  }
+
   return score;
 }
 
 export function selectBestLocalEnglishVoice(
   voices: readonly Voice[],
   preferredLanguage: BaseAccent = 'en-US',
-  explicitVoiceId?: string | null
+  explicitVoiceId?: string | null,
+  preferredGender?: 'F' | 'M'
 ): Voice | null {
   if (explicitVoiceId) {
     const exact = voices.find((v) => v.identifier === explicitVoiceId);
@@ -366,7 +447,7 @@ export function selectBestLocalEnglishVoice(
     .filter((v) => normalizeLocaleTag(v.language).startsWith('en'))
     .map((voice) => ({
       voice,
-      score: scoreLocalVoice(voice, preferredNorm),
+      score: scoreLocalVoice(voice, preferredNorm, preferredGender),
     }))
     .sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
@@ -410,12 +491,16 @@ function buildCacheKey(params: {
 }
 
 function makeShortFileKey(cacheKey: string): string {
-  let hash = 2166136261;
+  let h1 = 2166136261;
+  let h2 = 33554467;
   for (let i = 0; i < cacheKey.length; i += 1) {
-    hash ^= cacheKey.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+    const code = cacheKey.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 16777619);
   }
-  return `k_${(hash >>> 0).toString(36)}_${cacheKey.length}`;
+  return `k_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}_${cacheKey.length}`;
 }
 
 function storeCachedEntry(entry: CachedTtsAudio): void {
@@ -498,12 +583,17 @@ async function playLocalWavFile(
     onStart?: () => void;
     onDone?: () => void;
     onError?: (err: Error) => void;
-  }
+  },
+  deps?: HybridTtsDependencies
 ): Promise<boolean> {
   const setMode =
-    overrideDeps.setPlaybackAudioMode ?? defaultSetPlaybackAudioMode;
+    deps?.setPlaybackAudioMode ??
+    overrideDeps.setPlaybackAudioMode ??
+    defaultSetPlaybackAudioMode;
   const makePlayer =
-    overrideDeps.createAudioPlayer ?? defaultCreateAudioPlayer;
+    deps?.createAudioPlayer ??
+    overrideDeps.createAudioPlayer ??
+    defaultCreateAudioPlayer;
 
   await setMode();
   releaseActivePlayer();
@@ -541,6 +631,8 @@ async function speakViaLocalSpeech(
     rate: number;
     language: BaseAccent;
     localVoiceId?: string | null;
+    preferredGender?: 'F' | 'M';
+    pitch?: number;
     onStart?: () => void;
     onDone?: () => void;
     onError?: (err: Error) => void;
@@ -558,17 +650,19 @@ async function speakViaLocalSpeech(
     selectedVoice = selectBestLocalEnglishVoice(
       available,
       options.language,
-      options.localVoiceId
+      options.localVoiceId,
+      options.preferredGender
     );
   } catch {
     selectedVoice = null;
   }
 
   const chosenVoiceId = selectedVoice?.identifier ?? options.localVoiceId ?? null;
+  const clampedPitch = Math.min(1.15, Math.max(0.85, options.pitch ?? 1.0));
   const speechOpts: SpeechOptions = {
     language: selectedVoice?.language ?? options.language,
     rate: clampSpeechRate(options.rate),
-    pitch: 1.0,
+    pitch: clampedPitch,
     ...(chosenVoiceId ? { voice: chosenVoiceId } : {}),
     onStart: () => {
       notifySpeakingState(true);
@@ -588,7 +682,14 @@ async function speakViaLocalSpeech(
     },
   };
 
-  speech.speak(cleanedText, speechOpts);
+  try {
+    speech.speak(cleanedText, speechOpts);
+  } catch (err) {
+    notifySpeakingState(false);
+    options.onError?.(
+      err instanceof Error ? err : new Error(String(err))
+    );
+  }
   return chosenVoiceId;
 }
 
@@ -622,12 +723,35 @@ export async function speakTutorText(
       text: cleaned,
     });
     const storage = getCacheStorage();
+    const shortKey = makeShortFileKey(cacheKey);
     const existing = cachedAudioMap.get(cacheKey);
+    const diskUri =
+      !existing || !storage.exists(existing.fileUri)
+        ? storage.getFileUriForKey?.(shortKey) ?? null
+        : null;
+    const reusableUri =
+      existing && storage.exists(existing.fileUri)
+        ? existing.fileUri
+        : diskUri && storage.exists(diskUri)
+          ? diskUri
+          : null;
 
     try {
-      if (existing && storage.exists(existing.fileUri)) {
-        lastCachedKey = existing.cacheKey;
-        const played = await playLocalWavFile(existing.fileUri, options.rate, {
+      if (reusableUri) {
+        if (!existing || existing.fileUri !== reusableUri) {
+          storeCachedEntry({
+            cacheKey,
+            fileUri: reusableUri,
+            text: cleaned,
+            voiceName: geminiVoice,
+            language: options.language,
+            model: ttsModel,
+            durationMs: 0,
+          });
+        } else {
+          lastCachedKey = existing.cacheKey;
+        }
+        const played = await playLocalWavFile(reusableUri, options.rate, {
           onStart: options.onStart,
           onDone: options.onDone,
           onError: options.onError,
@@ -651,7 +775,7 @@ export async function speakTutorText(
       });
 
       const fileUri = await storage.writeWavBase64(
-        makeShortFileKey(cacheKey),
+        shortKey,
         synth.audioBase64
       );
 
@@ -687,6 +811,8 @@ export async function speakTutorText(
         rate: options.rate,
         language: options.language,
         localVoiceId: explicitLocalVoiceId,
+        preferredGender: options.preferredGender,
+        pitch: options.pitch,
         onStart: options.onStart,
         onDone: options.onDone,
         onError: options.onError,
@@ -706,6 +832,8 @@ export async function speakTutorText(
     rate: options.rate,
     language: options.language,
     localVoiceId: explicitLocalVoiceId,
+    preferredGender: options.preferredGender,
+    pitch: options.pitch,
     onStart: options.onStart,
     onDone: options.onDone,
     onError: options.onError,
@@ -765,4 +893,64 @@ export async function replayLastTutorAudio(
     cached: false,
     voiceUsed: null,
   };
+}
+
+function extensionForAudioMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('m4a') || lower.includes('mp4')) return 'm4a';
+  if (lower.includes('aac')) return 'aac';
+  if (lower.includes('webm')) return 'webm';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('mp3') || lower.includes('mpeg')) return 'mp3';
+  return 'wav';
+}
+
+export async function playUserRecordedBase64(
+  params: {
+    base64: string;
+    mimeType: string;
+    rate?: number;
+  },
+  callbacks?: {
+    onStart?: () => void;
+    onDone?: () => void;
+    onError?: (err: Error) => void;
+  },
+  deps?: HybridTtsDependencies
+): Promise<void> {
+  const cleaned = params.base64.trim();
+  if (!cleaned) {
+    throw new Error('No hay audio grabado disponible para reproducir.');
+  }
+
+  await stopTutorSpeech();
+
+  let fileUri = '';
+  const fsMod = getExpoFileSystemModule();
+  if (fsMod) {
+    const ext = extensionForAudioMime(params.mimeType);
+    const target = new fsMod.File(fsMod.Paths.cache, `user_replay_clip.${ext}`);
+    if (target.exists) {
+      target.delete();
+    }
+    target.create({ overwrite: true, intermediates: true });
+    await target.write(base64ToBytes(cleaned));
+    fileUri = target.uri;
+  } else {
+    const storage = deps?.cacheStorage ?? overrideDeps.cacheStorage;
+    if (!storage) {
+      throw new Error('Almacenamiento temporal no disponible para reproducir tu voz.');
+    }
+    fileUri = await storage.writeWavBase64('user_replay_clip', cleaned);
+  }
+
+  const played = await playLocalWavFile(
+    fileUri,
+    params.rate ?? 1.0,
+    callbacks ?? {},
+    deps
+  );
+  if (!played) {
+    throw new Error('Reproductor de audio no disponible en este dispositivo.');
+  }
 }

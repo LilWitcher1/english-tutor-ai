@@ -1,5 +1,7 @@
 import type { GeminiModelId } from '../../config/envCore';
 import type {
+  ApiKeyMode,
+  AppThemeId,
   AvatarStyle,
   BaseAccent,
   CEFRLevel,
@@ -7,6 +9,7 @@ import type {
   TtsEngine,
   UserProfile,
 } from '../../domain/types';
+import { normalizeAppThemeId } from '../../theme/themes';
 import type { SqlBindValue, SqlDatabase } from '../types';
 
 interface RawUserProfileRow {
@@ -22,6 +25,8 @@ interface RawUserProfileRow {
   tts_engine: TtsEngine;
   gemini_tts_voice: string;
   preferred_model: GeminiModelId;
+  api_key_mode: ApiKeyMode;
+  allow_paid_tts: number;
   monthly_budget_eur: number;
   hands_free_mode: number;
   speech_rate_manual_override: number;
@@ -32,6 +37,7 @@ interface RawUserProfileRow {
   extra_tutor_instructions: string;
   avatar_enabled: number;
   avatar_style: AvatarStyle;
+  app_theme?: AppThemeId;
   created_at: string;
   updated_at: string;
 }
@@ -46,6 +52,8 @@ export interface ProfileSettingsPatch {
   tts_engine?: TtsEngine;
   gemini_tts_voice?: string;
   preferred_model?: GeminiModelId;
+  api_key_mode?: ApiKeyMode;
+  allow_paid_tts?: boolean;
   monthly_budget_eur?: number;
   hands_free_mode?: boolean;
   speech_rate_manual_override?: boolean;
@@ -56,6 +64,7 @@ export interface ProfileSettingsPatch {
   extra_tutor_instructions?: string;
   avatar_enabled?: boolean;
   avatar_style?: AvatarStyle;
+  app_theme?: AppThemeId;
 }
 
 const MAX_EXTRA_INSTRUCTIONS_LENGTH = 600;
@@ -63,6 +72,11 @@ const MAX_EXTRA_INSTRUCTIONS_LENGTH = 600;
 function normalizeAvatarStyle(raw: string | undefined | null): AvatarStyle {
   if (raw === 'maya' || raw === 'nova') return raw;
   return 'alex';
+}
+
+function normalizeApiKeyMode(raw: string | undefined | null): ApiKeyMode {
+  if (raw === 'paid_only' || raw === 'free_only') return raw;
+  return 'free_first';
 }
 
 function mapProfileRow(row: RawUserProfileRow): UserProfile {
@@ -77,12 +91,14 @@ function mapProfileRow(row: RawUserProfileRow): UserProfile {
     last_session_at: row.last_session_at,
     tts_voice_id: row.tts_voice_id,
     tts_engine:
-      row.tts_engine === 'local_speech' ? 'local_speech' : 'gemini_tts',
+      row.tts_engine === 'gemini_tts' ? 'gemini_tts' : 'local_speech',
     gemini_tts_voice:
       row.gemini_tts_voice && row.gemini_tts_voice.trim().length > 0
         ? row.gemini_tts_voice.trim()
         : 'Kore',
     preferred_model: row.preferred_model,
+    api_key_mode: normalizeApiKeyMode(row.api_key_mode),
+    allow_paid_tts: row.allow_paid_tts === 1,
     monthly_budget_eur: row.monthly_budget_eur,
     hands_free_mode: row.hands_free_mode === 1,
     speech_rate_manual_override: row.speech_rate_manual_override === 1,
@@ -93,6 +109,7 @@ function mapProfileRow(row: RawUserProfileRow): UserProfile {
     extra_tutor_instructions: row.extra_tutor_instructions ?? '',
     avatar_enabled: row.avatar_enabled !== 0,
     avatar_style: normalizeAvatarStyle(row.avatar_style),
+    app_theme: normalizeAppThemeId(row.app_theme),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -153,6 +170,14 @@ export async function updateProfileSettings(
     assignments.push('preferred_model = ?');
     params.push(patch.preferred_model);
   }
+  if (patch.api_key_mode !== undefined) {
+    assignments.push('api_key_mode = ?');
+    params.push(normalizeApiKeyMode(patch.api_key_mode));
+  }
+  if (patch.allow_paid_tts !== undefined) {
+    assignments.push('allow_paid_tts = ?');
+    params.push(patch.allow_paid_tts ? 1 : 0);
+  }
   if (patch.monthly_budget_eur !== undefined) {
     assignments.push('monthly_budget_eur = ?');
     params.push(Math.max(1, patch.monthly_budget_eur));
@@ -194,6 +219,10 @@ export async function updateProfileSettings(
   if (patch.avatar_style !== undefined) {
     assignments.push('avatar_style = ?');
     params.push(normalizeAvatarStyle(patch.avatar_style));
+  }
+  if (patch.app_theme !== undefined) {
+    assignments.push('app_theme = ?');
+    params.push(normalizeAppThemeId(patch.app_theme));
   }
 
   if (assignments.length === 0) {

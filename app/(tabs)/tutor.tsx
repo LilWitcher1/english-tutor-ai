@@ -9,8 +9,10 @@ import {
 } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   AppState,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -22,11 +24,24 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../../src/components/AudioWaveform';
 import { ChunksGoalBar } from '../../src/components/ChunksGoalBar';
+import { ExplainAnswerPanel } from '../../src/components/ExplainAnswerPanel';
 import { FeedbackCard } from '../../src/components/FeedbackCard';
+import {
+  InteractiveBotText,
+  InteractiveUserText,
+} from '../../src/components/InteractiveBubbleText';
 import { MissionCard } from '../../src/components/MissionCard';
 import { TutorAvatar } from '../../src/components/TutorAvatar';
-import { getEnvStatus } from '../../src/config/env';
 import { useDb } from '../../src/db/DbProvider';
+import {
+  appendChatHistoryEntry,
+  getChatHistoryByDay,
+  getLocalDayKey,
+  getTodayChatHistory,
+  listChatHistoryDays,
+  parseHistoryChunks,
+  parseHistoryCorrections,
+} from '../../src/db/repositories/chatHistoryRepo';
 import { getUnitById } from '../../src/db/repositories/curriculumRepo';
 import { getMistakeById } from '../../src/db/repositories/mistakeRepo';
 import { updateProfileSettings } from '../../src/db/repositories/profileRepo';
@@ -39,11 +54,17 @@ import {
   mergeUsedChunks,
   PIMSLEUR_DRILL_MAX_TURNS,
   PIMSLEUR_DRILL_PASS_TARGET,
+  REVIEW_MAX_TURNS,
   ROLEPLAY_MAX_TURNS,
 } from '../../src/domain/acquisitionHelpers';
 import { resolveAvatarState } from '../../src/domain/avatarConfig';
+import type {
+  VocabHighlightItem,
+  WordCorrectionItem,
+} from '../../src/domain/interactiveText';
 import { applyTurnProgress } from '../../src/domain/progressionEngine';
 import type {
+  ExplainAnswerResponse,
   RoleplayMission,
   SessionChunkItem,
   ShadowingEvalResponse,
@@ -52,8 +73,11 @@ import type {
   TutorCorrection,
 } from '../../src/domain/tutorSchemas';
 import type {
+  ChatHistoryDaySummary,
+  ChatHistoryEntry,
   CurriculumUnit,
   MistakeRecord,
+  PracticeMode,
   TutorEmotion,
 } from '../../src/domain/types';
 import {
@@ -67,35 +91,72 @@ import {
   MAX_HISTORY_TURNS,
 } from '../../src/services/promptBuilder';
 import { finalizeSessionIfNeeded } from '../../src/services/sessionLifecycle';
+import { maybeAutoPushToDrive } from '../../src/services/driveSyncService';
 import { processTurnMistakes } from '../../src/services/srsService';
 import {
   ALLOWED_SPEECH_RATES,
   DEFAULT_GEMINI_TTS_VOICE,
   isTtsSpeaking,
+  playUserRecordedBase64,
   replayLastTutorAudio,
   speakTutorText,
   stopTutorSpeech,
   subscribeTtsSpeaking,
   type SpeakEngineInfo,
 } from '../../src/services/ttsService';
-import { COLORS } from '../../src/theme/colors';
+import { useAppTheme, useThemedStyles, type ThemeColors } from '../../src/theme/colors';
+
+const MAX_STORED_USER_AUDIO_CLIPS = 20;
 
 interface ChatTurnItem {
   id: string;
   role: 'tutor' | 'user';
   textEn: string;
   textEsHint?: string;
+  userAudio?: RecordedAudioClip;
   revealedText: boolean;
   revealedTranslation: boolean;
   corrections: TutorCorrection[];
+  vocabHighlights?: VocabHighlightItem[];
+  wordCorrections?: WordCorrectionItem[];
+  explanation?: ExplainAnswerResponse;
+  explanationOpen?: boolean;
   pronunciationTip: string | null;
   ukDifference: string | null;
   connectedSpeechTip: string | null;
   turn8MiniSummary: string | null;
 }
 
+function capRetainedUserAudio(items: ChatTurnItem[]): ChatTurnItem[] {
+  let seenAudio = 0;
+  const keepIds = new Set<string>();
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i].userAudio) {
+      seenAudio += 1;
+      if (seenAudio <= MAX_STORED_USER_AUDIO_CLIPS) {
+        keepIds.add(items[i].id);
+      }
+    }
+  }
+  return items.map((item) =>
+    item.userAudio && !keepIds.has(item.id)
+      ? { ...item, userAudio: undefined }
+      : item
+  );
+}
+
 type CaptureMode = 'tap' | 'hold';
 type RecordingTarget = 'chat' | 'shadowing' | null;
+type ActiveTutorAction =
+  | null
+  | 'send'
+  | 'greeting'
+  | 'rephrase'
+  | 'hint'
+  | 'shadowing'
+  | 'shadowing_eval'
+  | 'summarize'
+  | 'explain';
 
 function makeUid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -110,7 +171,41 @@ function formatVoiceBadge(info: SpeakEngineInfo): string {
   return info.fallbackReason ? 'Respaldo Local (0 €)' : 'Voz Local (0 €)';
 }
 
+function mapHistoryEntryToChatTurn(
+  entry: ChatHistoryEntry,
+  revealedTextDefault: boolean
+): ChatTurnItem {
+  return {
+    id: `hist-${entry.id}`,
+    role: entry.role,
+    textEn: entry.text_en,
+    textEsHint: entry.text_es_hint ?? undefined,
+    revealedText: entry.role === 'user' ? true : revealedTextDefault,
+    revealedTranslation: false,
+    corrections: parseHistoryCorrections(entry.corrections_json),
+    pronunciationTip: entry.pronunciation_tip,
+    ukDifference: entry.uk_difference,
+    connectedSpeechTip: entry.connected_speech_tip,
+    turn8MiniSummary: entry.turn_8_mini_summary,
+  };
+}
+
+function formatDayChipLabel(dayKey: string): string {
+  const today = getLocalDayKey(new Date());
+  if (dayKey === today) {
+    return `Hoy (${dayKey})`;
+  }
+  const yesterdayDate = new Date();
+  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+  if (dayKey === getLocalDayKey(yesterdayDate)) {
+    return `Ayer (${dayKey})`;
+  }
+  return dayKey;
+}
+
 export default function TutorScreen() {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const router = useRouter();
   const params = useLocalSearchParams<{
     drillMistakeId?: string;
@@ -118,23 +213,32 @@ export default function TutorScreen() {
     reviewUnitId?: string;
     practiceNonce?: string;
   }>();
-  const { db, profile, currentUnit, refresh } = useDb();
-  const envStatus = getEnvStatus();
+  const { db, profile, currentUnit, envStatus, refresh } = useDb();
 
   const [sessionUid, setSessionUid] = useState(() => makeUid('sess'));
   const [messages, setMessages] = useState<ChatTurnItem[]>([]);
   const [inputText, setInputText] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [activeAction, setActiveAction] = useState<ActiveTutorAction>(null);
+  const busy = activeAction !== null;
+  const [loadingTtsId, setLoadingTtsId] = useState<string | null>(null);
+  const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [voiceBadge, setVoiceBadge] = useState<string>('Voz híbrida');
+  const [voiceBadge, setVoiceBadge] = useState<string>('Voz local');
+  const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
   const [tutorEmotion, setTutorEmotion] = useState<TutorEmotion>('happy');
   const [isTutorSpeaking, setIsTutorSpeaking] = useState<boolean>(() =>
     isTtsSpeaking()
   );
+  const micPulseAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    return subscribeTtsSpeaking(setIsTutorSpeaking);
+    return subscribeTtsSpeaking((speaking) => {
+      setIsTutorSpeaking(speaking);
+      if (!speaking) {
+        setPlayingTtsId(null);
+      }
+    });
   }, []);
 
   // Acquisition Method 1: Lexical Approach (Chunking)
@@ -155,6 +259,7 @@ export default function TutorScreen() {
 
   // Optional review unit launched from Roadmap
   const [reviewUnit, setReviewUnit] = useState<CurriculumUnit | null>(null);
+  const [reviewTurn, setReviewTurn] = useState<number>(1);
 
   // Manual recording state (NO VAD)
   const [captureMode, setCaptureMode] = useState<CaptureMode>('tap');
@@ -163,6 +268,42 @@ export default function TutorScreen() {
     durationMs: 0,
     level: 0,
   });
+
+  useEffect(() => {
+    if (recTarget !== 'chat') {
+      micPulseAnim.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(micPulseAnim, {
+          toValue: 1.12,
+          duration: 600,
+          useNativeDriver: true,
+        }),
+        Animated.timing(micPulseAnim, {
+          toValue: 1,
+          duration: 600,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [micPulseAnim, recTarget]);
+
+  // Persistent daily history + Modal viewer state
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyDays, setHistoryDays] = useState<ChatHistoryDaySummary[]>([]);
+  const [selectedHistoryDay, setSelectedHistoryDay] = useState<string | null>(
+    null
+  );
+  const [historyEntries, setHistoryEntries] = useState<ChatHistoryEntry[]>([]);
+  const [historyTranslatedIds, setHistoryTranslatedIds] = useState<
+    Record<number, boolean>
+  >({});
 
   // Quick rescue state
   const [hintBox, setHintBox] = useState<SpeakingHintResponse | null>(null);
@@ -179,9 +320,55 @@ export default function TutorScreen() {
   const autoGreetAttemptedRef = useRef(false);
   const handledLaunchRef = useRef<string>('');
   const summarizingRef = useRef(false);
+  const isRequestingPermissionRef = useRef(false);
+  const prevMessageCountRef = useRef(0);
   const sessionStartedAtRef = useRef(Date.now());
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const recorderRef = useRef(createManualAudioRecorder());
+
+  const openHistoryModal = useCallback(async () => {
+    if (!db) return;
+    setHistoryModalOpen(true);
+    setHistoryLoading(true);
+    try {
+      const days = await listChatHistoryDays(db, 60);
+      setHistoryDays(days);
+      const todayKey = getLocalDayKey(new Date());
+      const defaultDay =
+        days.find((d) => d.day_key === todayKey)?.day_key ??
+        days[0]?.day_key ??
+        todayKey;
+      setSelectedHistoryDay(defaultDay);
+      const entries = await getChatHistoryByDay(db, defaultDay);
+      setHistoryEntries(entries);
+    } catch {
+      setHistoryEntries([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [db]);
+
+  const selectHistoryDay = useCallback(
+    async (dayKey: string) => {
+      if (!db) return;
+      setSelectedHistoryDay(dayKey);
+      setHistoryLoading(true);
+      try {
+        const entries = await getChatHistoryByDay(db, dayKey);
+        setHistoryEntries(entries);
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [db]
+  );
+
+  const toggleHistoryTranslation = useCallback((entryId: number) => {
+    setHistoryTranslatedIds((prev) => ({
+      ...prev,
+      [entryId]: !prev[entryId],
+    }));
+  }, []);
 
   // Latest state refs for AppState lifecycle listener
   const dbRef = useRef(db);
@@ -194,10 +381,17 @@ export default function TutorScreen() {
   activeUnitRef.current = activeUnit;
   sessionUidRef.current = sessionUid;
 
+  const loadingTtsIdRef = useRef<string | null>(null);
+  const playingTtsIdRef = useRef<string | null>(null);
+  loadingTtsIdRef.current = loadingTtsId;
+  playingTtsIdRef.current = playingTtsId;
+
   const speechRate = profile?.speech_rate ?? 0.75;
   const baseAccent = profile?.base_accent ?? 'en-US';
   const audioFirst = profile?.audio_first_mode ?? true;
-  const ttsEngine = profile?.tts_engine ?? 'gemini_tts';
+  const ttsEngine = profile?.tts_engine ?? 'local_speech';
+  const apiKeyMode = profile?.api_key_mode ?? 'free_first';
+  const allowPaidTts = profile?.allow_paid_tts ?? false;
   const geminiVoice = profile?.gemini_tts_voice ?? DEFAULT_GEMINI_TTS_VOICE;
   const localVoiceId = profile?.tts_voice_id ?? null;
 
@@ -212,6 +406,8 @@ export default function TutorScreen() {
           ? createGeminiService({
               db,
               defaultModel: profile?.preferred_model ?? envStatus.activeModel,
+              keyMode: apiKeyMode,
+              allowPaidTts,
             })
           : null;
 
@@ -226,6 +422,8 @@ export default function TutorScreen() {
       };
     },
     [
+      allowPaidTts,
+      apiKeyMode,
       baseAccent,
       db,
       envStatus.activeModel,
@@ -240,29 +438,149 @@ export default function TutorScreen() {
   );
 
   const speakMessage = useCallback(
-    (text: string, rateOverride?: number) => {
-      void speakTutorText(text, buildTtsOptions(rateOverride)).then(() => {
-        if (ttsEngine === 'gemini_tts' && db) {
-          void refresh();
-        }
-      });
+    (text: string, rateOverride?: number, targetId = 'auto') => {
+      if (targetId !== 'auto' && playingTtsIdRef.current === targetId) {
+        void stopTutorSpeech();
+        setPlayingTtsId(null);
+        setLoadingTtsId(null);
+        return;
+      }
+      if (loadingTtsIdRef.current !== null) {
+        return;
+      }
+
+      setLoadingTtsId(targetId);
+      const baseOpts = buildTtsOptions(rateOverride);
+      void speakTutorText(text, {
+        ...baseOpts,
+        onStart: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId(targetId);
+        },
+        onDone: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+        },
+        onError: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+        },
+      })
+        .then((info) => {
+          if (info.engine === 'gemini_tts') {
+            setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+            if (db) {
+              void refresh();
+            }
+          } else {
+            setTimeout(() => {
+              setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+            }, 1200);
+          }
+        })
+        .catch(() => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+        });
     },
-    [buildTtsOptions, db, refresh, ttsEngine]
+    [buildTtsOptions, db, refresh]
+  );
+
+  const playUserClip = useCallback(
+    async (msg: ChatTurnItem) => {
+      if (!msg.userAudio) return;
+      const targetId = `${msg.id}:self`;
+      if (playingTtsIdRef.current === targetId) {
+        await stopTutorSpeech();
+        setPlayingTtsId(null);
+        setLoadingTtsId(null);
+        return;
+      }
+      if (loadingTtsIdRef.current !== null) return;
+
+      setLoadingTtsId(targetId);
+      try {
+        await playUserRecordedBase64(
+          {
+            base64: msg.userAudio.base64,
+            mimeType: msg.userAudio.mimeType,
+            rate: speechRate,
+          },
+          {
+            onStart: () => {
+              setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+              setPlayingTtsId(targetId);
+            },
+            onDone: () => {
+              setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+              setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+            },
+            onError: (err) => {
+              setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+              setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+              setErrorBanner(err.message);
+            },
+          }
+        );
+      } catch (err) {
+        setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+        setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo reproducir tu grabación.'
+        );
+      }
+    },
+    [speechRate]
   );
 
   const replayMessage = useCallback(
-    (text: string, rateOverride?: number) => {
+    (text: string, rateOverride?: number, targetId = 'repeat_last') => {
+      if (playingTtsIdRef.current === targetId && rateOverride === undefined) {
+        void stopTutorSpeech();
+        setPlayingTtsId(null);
+        setLoadingTtsId(null);
+        return;
+      }
+      if (loadingTtsIdRef.current !== null) {
+        return;
+      }
+
+      setLoadingTtsId(targetId);
       const opts = buildTtsOptions(rateOverride);
       void replayLastTutorAudio(opts.rate, {
         ...opts,
         text,
-      }).then(() => {
-        if (ttsEngine === 'gemini_tts' && db) {
-          void refresh();
-        }
-      });
+        onStart: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId(targetId);
+        },
+        onDone: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+        },
+        onError: () => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+          setPlayingTtsId((prev) => (prev === targetId ? null : prev));
+        },
+      })
+        .then((info) => {
+          if (info.engine === 'gemini_tts') {
+            setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+            if (db) {
+              void refresh();
+            }
+          } else {
+            setTimeout(() => {
+              setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+            }, 1200);
+          }
+        })
+        .catch(() => {
+          setLoadingTtsId((prev) => (prev === targetId ? null : prev));
+        });
     },
-    [buildTtsOptions, db, refresh, ttsEngine]
+    [buildTtsOptions, db, refresh]
   );
 
   const lastTutorMessage = [...messages]
@@ -285,10 +603,15 @@ export default function TutorScreen() {
       }
 
       summarizingRef.current = true;
+      if (!options.silent) {
+        setActiveAction('summarize');
+      }
       try {
         const gemini = createGeminiService({
           db: activeDb,
           defaultModel: activeProfile.preferred_model,
+          keyMode: activeProfile.api_key_mode,
+          allowPaidTts: activeProfile.allow_paid_tts,
         });
         const outcome = await finalizeSessionIfNeeded(activeDb, gemini, {
           sessionUid: sessionUidRef.current,
@@ -298,19 +621,14 @@ export default function TutorScreen() {
         });
 
         if (outcome.summarized && options.rotateSession) {
-          setMessages([]);
-          setSessionChunks([]);
-          setUsedChunks([]);
-          setRoleplayMission(null);
-          setRoleplayTurn(1);
           setSessionUid(makeUid('sess'));
           sessionStartedAtRef.current = Date.now();
-          autoGreetAttemptedRef.current = false;
           if (!options.silent) {
             setStatusBanner(
-              'Sesión guardada en tu historial compacto (session_summaries).'
+              'Resumen guardado en session_summaries. Tu conversación completa sigue guardada en Historial por días.'
             );
           }
+          void maybeAutoPushToDrive(activeDb, { deviceName: 'android' });
           await refresh();
         } else if (!options.silent) {
           setStatusBanner(
@@ -327,6 +645,9 @@ export default function TutorScreen() {
         }
       } finally {
         summarizingRef.current = false;
+        if (!options.silent) {
+          setActiveAction((prev) => (prev === 'summarize' ? null : prev));
+        }
       }
     },
     [envStatus.configured, refresh]
@@ -337,11 +658,15 @@ export default function TutorScreen() {
       const targetUnit = targetUnitOverride ?? currentUnit;
       if (!db || !profile || !targetUnit || !envStatus.configured) return;
 
-      setBusy(true);
+      const isReview = Boolean(
+        targetUnitOverride && targetUnitOverride.id !== currentUnit?.id
+      );
+
+      setActiveAction('greeting');
       setErrorBanner(null);
       setStatusBanner(
-        targetUnitOverride
-          ? `Iniciando repaso de ${targetUnit.id}...`
+        isReview
+          ? `Iniciando repaso ${targetUnit.cefr_level} de ${targetUnit.id} (5–6 turnos)...`
           : 'Conectando con tu tutor...'
       );
 
@@ -349,8 +674,9 @@ export default function TutorScreen() {
       setSessionUid(newUid);
       setSessionChunks([]);
       setUsedChunks([]);
+      setReviewTurn(1);
       setRoleplayMission(
-        !targetUnitOverride && targetUnit.mastery_score >= 75
+        !isReview && targetUnit.mastery_score >= 75
           ? buildDefaultRoleplayMission(targetUnit)
           : null
       );
@@ -358,13 +684,16 @@ export default function TutorScreen() {
 
       try {
         const packet = await buildContextPacketFromDb(db, {
-          practiceMode: 'normal_unit',
+          practiceMode: isReview ? 'unit_review' : 'normal_unit',
           turnNumberInWindow: 1,
+          reviewTurnNumber: isReview ? 1 : undefined,
           overrideUnit: targetUnit,
         });
         const gemini = createGeminiService({
           db,
           defaultModel: profile.preferred_model,
+          keyMode: profile.api_key_mode,
+          allowPaidTts: profile.allow_paid_tts,
         });
         const res = await gemini.generateGreeting(packet);
 
@@ -373,6 +702,17 @@ export default function TutorScreen() {
           role: 'tutor',
           textContent: res.data.tutor_reply_en,
           tutorEsHint: res.data.tutor_reply_es_hint,
+        });
+
+        await appendChatHistoryEntry(db, {
+          sessionUid: newUid,
+          unitId: targetUnit.id,
+          role: 'tutor',
+          textEn: res.data.tutor_reply_en,
+          textEsHint: res.data.tutor_reply_es_hint,
+          ukDifference: res.data.uk_difference,
+          connectedSpeechTip: res.data.connected_speech_tip,
+          sessionChunks: res.data.session_chunks ?? null,
         });
 
         if (res.data.session_chunks && res.data.session_chunks.length > 0) {
@@ -391,6 +731,7 @@ export default function TutorScreen() {
           revealedText: !profile.audio_first_mode,
           revealedTranslation: false,
           corrections: [],
+          vocabHighlights: res.data.vocab_highlights,
           pronunciationTip: null,
           ukDifference: res.data.uk_difference,
           connectedSpeechTip: res.data.connected_speech_tip,
@@ -398,9 +739,9 @@ export default function TutorScreen() {
         };
 
         sessionStartedAtRef.current = Date.now();
-        setMessages([newItem]);
+        setMessages((prev) => [...prev, newItem]);
         setStatusBanner(null);
-        speakMessage(res.data.tutor_reply_en);
+        speakMessage(res.data.tutor_reply_en, undefined, newItem.id);
         await refresh();
       } catch (err) {
         setStatusBanner(null);
@@ -410,7 +751,7 @@ export default function TutorScreen() {
             : 'No se pudo iniciar el saludo automático.'
         );
       } finally {
-        setBusy(false);
+        setActiveAction(null);
       }
     },
     [
@@ -451,7 +792,7 @@ export default function TutorScreen() {
       const drillUid = makeUid('drill');
       setSessionUid(drillUid);
       setMessages([]);
-      setBusy(true);
+      setActiveAction('greeting');
       setErrorBanner(null);
       setStatusBanner(
         'Iniciando Recuerdo Activo Oral (estilo Pimsleur): produce la forma correcta de memoria.'
@@ -467,6 +808,8 @@ export default function TutorScreen() {
         const gemini = createGeminiService({
           db,
           defaultModel: profile.preferred_model,
+          keyMode: profile.api_key_mode,
+          allowPaidTts: profile.allow_paid_tts,
         });
         const res = await gemini.startMistakeDrill(packet);
 
@@ -475,6 +818,15 @@ export default function TutorScreen() {
           role: 'tutor',
           textContent: res.data.tutor_reply_en,
           tutorEsHint: res.data.tutor_reply_es_hint,
+        });
+
+        await appendChatHistoryEntry(db, {
+          sessionUid: drillUid,
+          unitId: mistake.unit_id ?? currentUnit?.id ?? null,
+          role: 'tutor',
+          textEn: res.data.tutor_reply_en,
+          textEsHint: res.data.tutor_reply_es_hint,
+          connectedSpeechTip: res.data.connected_speech_tip,
         });
 
         const firstPromptItem: ChatTurnItem = {
@@ -495,7 +847,7 @@ export default function TutorScreen() {
         setTutorEmotion(res.data.tutor_emotion ?? 'encouraging');
         setMessages([firstPromptItem]);
         setStatusBanner(null);
-        speakMessage(res.data.tutor_reply_en);
+        speakMessage(res.data.tutor_reply_en, undefined, firstPromptItem.id);
         await refresh();
       } catch (err) {
         setStatusBanner(null);
@@ -505,7 +857,7 @@ export default function TutorScreen() {
             : 'No se pudo iniciar la práctica oral del error.'
         );
       } finally {
-        setBusy(false);
+        setActiveAction(null);
       }
     },
     [db, envStatus.configured, profile, refresh, speakMessage]
@@ -571,10 +923,52 @@ export default function TutorScreen() {
     startNormalOrReviewSession,
   ]);
 
-  // Normal initial auto-greeting
+  // Hydrate today's full conversation + chunks from SQLite before deciding whether to auto-greet
+  useEffect(() => {
+    if (!db || !profile || historyLoaded) return;
+    let cancelled = false;
+
+    void getTodayChatHistory(db)
+      .then((entries) => {
+        if (cancelled) return;
+        if (
+          entries.length > 0 &&
+          !params.drillMistakeId &&
+          !params.reviewUnitId
+        ) {
+          autoGreetAttemptedRef.current = true;
+          const restored = entries.map((entry) =>
+            mapHistoryEntryToChatTurn(entry, !profile.audio_first_mode)
+          );
+          setMessages(restored);
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const chunks = parseHistoryChunks(entries[i].session_chunks_json);
+            if (chunks.length > 0) {
+              setSessionChunks(chunks);
+              break;
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Non-fatal: fall back to empty session if chat_history read fails
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setHistoryLoaded(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [db, historyLoaded, params.drillMistakeId, params.reviewUnitId, profile]);
+
+  // Normal initial auto-greeting (only when today's persisted chat is empty)
   useEffect(() => {
     if (
       db &&
+      historyLoaded &&
       profile?.placement_completed &&
       currentUnit &&
       envStatus.configured &&
@@ -592,6 +986,7 @@ export default function TutorScreen() {
     currentUnit,
     db,
     envStatus.configured,
+    historyLoaded,
     messages.length,
     params.drillMistakeId,
     params.reviewUnitId,
@@ -599,17 +994,30 @@ export default function TutorScreen() {
     startNormalOrReviewSession,
   ]);
 
+  // Auto-scroll ONLY when a new turn is added (never when expanding translations/cards above)
+  useEffect(() => {
+    if (messages.length > prevMessageCountRef.current) {
+      requestAnimationFrame(() => {
+        scrollRef.current?.scrollToEnd({ animated: true });
+      });
+    }
+    prevMessageCountRef.current = messages.length;
+  }, [messages.length]);
+
   useEffect(() => {
     let previousState = AppState.currentState;
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (
-        previousState === 'active' &&
-        (nextState === 'background' || nextState === 'inactive')
-      ) {
-        void recorderRef.current.cancelRecording();
-        setRecTarget(null);
+      // Ignore Android 'inactive' (triggered by mic permission prompts / audio overlays)
+      // and NEVER wipe active conversation or chunks when backgrounding.
+      if (previousState === 'active' && nextState === 'background') {
         void stopTutorSpeech();
-        void finalizeCurrentSession({ rotateSession: true, silent: true });
+        if (
+          recorderRef.current.isRecording &&
+          !isRequestingPermissionRef.current
+        ) {
+          void recorderRef.current.cancelRecording();
+          setRecTarget(null);
+        }
       }
       previousState = nextState;
     });
@@ -620,7 +1028,7 @@ export default function TutorScreen() {
       void recorder.cancelRecording();
       void stopTutorSpeech();
     };
-  }, [finalizeCurrentSession]);
+  }, []);
 
   const handleSpeedPreset = async (rate: number) => {
     if (!db) return;
@@ -670,7 +1078,7 @@ export default function TutorScreen() {
       return;
     }
 
-    setBusy(true);
+    setActiveAction('send');
     setErrorBanner(null);
     setHintBox(null);
     if (!audioClip) {
@@ -686,6 +1094,7 @@ export default function TutorScreen() {
       id: userMsgId,
       role: 'user',
       textEn: placeholderText,
+      ...(audioClip ? { userAudio: audioClip } : {}),
       revealedText: true,
       revealedTranslation: false,
       corrections: [],
@@ -694,14 +1103,16 @@ export default function TutorScreen() {
       connectedSpeechTip: null,
       turn8MiniSummary: null,
     };
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => capRetainedUserAudio([...prev, userMsg]));
 
     try {
       const isDrill = Boolean(activeDrillMistake);
-      const effectiveMode = isDrill
+      const isReview =
+        !isDrill && Boolean(reviewUnit && reviewUnit.id !== currentUnit?.id);
+      const effectiveMode: PracticeMode = isDrill
         ? 'mistake_drill'
-        : reviewUnit
-          ? 'shadowing'
+        : isReview
+          ? 'unit_review'
           : 'normal_unit';
 
       const recentTurns = await getRecentActiveTurns(
@@ -712,13 +1123,14 @@ export default function TutorScreen() {
       const turnInWindow = (userTurnsCount % MAX_HISTORY_TURNS) + 1;
 
       const packet = await buildContextPacketFromDb(db, {
-        practiceMode: isDrill ? 'mistake_drill' : 'normal_unit',
+        practiceMode: effectiveMode,
         focusMistake: activeDrillMistake,
         turnNumberInWindow: turnInWindow,
         activeSessionChunks: isDrill
           ? undefined
           : sessionChunks.map((c) => c.chunk),
         roleplayTurnNumber: isChallengeActive ? roleplayTurn : undefined,
+        reviewTurnNumber: isReview ? reviewTurn : undefined,
         drillTurnNumber: isDrill ? drillTurn : undefined,
         overrideUnit: activeUnit,
       });
@@ -726,6 +1138,8 @@ export default function TutorScreen() {
       const gemini = createGeminiService({
         db,
         defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
       });
 
       const res = await gemini.sendTutorTurn({
@@ -752,7 +1166,14 @@ export default function TutorScreen() {
 
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === userMsgId ? { ...m, textEn: finalUserText } : m
+          m.id === userMsgId
+            ? {
+                ...m,
+                textEn: finalUserText,
+                wordCorrections: res.data.word_corrections,
+                corrections: res.data.corrections,
+              }
+            : m
         )
       );
 
@@ -769,6 +1190,26 @@ export default function TutorScreen() {
         role: 'tutor',
         textContent: res.data.tutor_reply_en,
         tutorEsHint: res.data.tutor_reply_es_hint,
+      });
+
+      await appendChatHistoryEntry(db, {
+        sessionUid,
+        unitId: activeUnit.id,
+        role: 'user',
+        textEn: finalUserText,
+      });
+
+      await appendChatHistoryEntry(db, {
+        sessionUid,
+        unitId: activeUnit.id,
+        role: 'tutor',
+        textEn: res.data.tutor_reply_en,
+        textEsHint: res.data.tutor_reply_es_hint,
+        corrections: res.data.corrections,
+        pronunciationTip: res.data.pronunciation_tip,
+        ukDifference: res.data.uk_difference,
+        connectedSpeechTip: res.data.connected_speech_tip,
+        turn8MiniSummary: res.data.turn_8_mini_summary,
       });
 
       // Update Chunking progress in normal/review conversation
@@ -838,11 +1279,15 @@ export default function TutorScreen() {
         }
       }
 
+      if (effectiveMode === 'unit_review') {
+        setReviewTurn((t) => Math.min(REVIEW_MAX_TURNS, t + 1));
+      }
+
       // Apply mastery progression (skip progress delta when in review or mistake_drill)
       const progressOutcome = await applyTurnProgress(db, {
         unitId: activeUnit.id,
         response: res.data,
-        practiceMode: effectiveMode === 'normal_unit' ? 'normal_unit' : 'mistake_drill',
+        practiceMode: effectiveMode,
       });
 
       const tutorReply: ChatTurnItem = {
@@ -853,6 +1298,7 @@ export default function TutorScreen() {
         revealedText: !audioFirst,
         revealedTranslation: false,
         corrections: res.data.corrections,
+        vocabHighlights: res.data.vocab_highlights,
         pronunciationTip: res.data.pronunciation_tip,
         ukDifference: res.data.uk_difference,
         connectedSpeechTip: res.data.connected_speech_tip,
@@ -870,7 +1316,7 @@ export default function TutorScreen() {
           ? res.data.tutor_emotion
           : fallbackRewardEmotion;
       setTutorEmotion(nextEmotion);
-      speakMessage(res.data.tutor_reply_en);
+      speakMessage(res.data.tutor_reply_en, undefined, tutorReply.id);
 
       if (progressOutcome.masteredNow) {
         setRoleplayMission(null);
@@ -898,11 +1344,15 @@ export default function TutorScreen() {
 
       await refresh();
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
+      if (!audioClip && trimmed) {
+        setInputText(trimmed);
+      }
       setErrorBanner(
         err instanceof Error ? err.message : 'Error al enviar el turno.'
       );
     } finally {
-      setBusy(false);
+      setActiveAction(null);
     }
   };
 
@@ -914,7 +1364,7 @@ export default function TutorScreen() {
       const trimmed = audioClip ? '' : shadowingInput.trim();
       if (!audioClip && !trimmed) return;
 
-      setBusy(true);
+      setActiveAction('shadowing_eval');
       setErrorBanner(null);
       try {
         const packet = await buildContextPacketFromDb(db, {
@@ -924,6 +1374,8 @@ export default function TutorScreen() {
         const gemini = createGeminiService({
           db,
           defaultModel: profile.preferred_model,
+          keyMode: profile.api_key_mode,
+          allowPaidTts: profile.allow_paid_tts,
         });
         const res = await gemini.evaluateShadowingAttempt({
           packet,
@@ -946,7 +1398,7 @@ export default function TutorScreen() {
           err instanceof Error ? err.message : 'Error evaluando Shadowing.'
         );
       } finally {
-        setBusy(false);
+        setActiveAction(null);
       }
     },
     [activeUnit, busy, db, profile, refresh, shadowingInput, shadowingPhrase]
@@ -982,9 +1434,10 @@ export default function TutorScreen() {
   );
 
   const handleStartRecording = async (target: 'chat' | 'shadowing') => {
-    if (busy || recTarget !== null) return;
+    if (busy || recTarget !== null || isRequestingPermissionRef.current) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
+    isRequestingPermissionRef.current = true;
     try {
       await recorderRef.current.startRecording({
         onStatus: setRecStatus,
@@ -1000,6 +1453,8 @@ export default function TutorScreen() {
           ? err.message
           : 'No se pudo acceder al micrófono.'
       );
+    } finally {
+      isRequestingPermissionRef.current = false;
     }
   };
 
@@ -1008,9 +1463,62 @@ export default function TutorScreen() {
     setRecTarget(null);
   };
 
+  const handleExplainAnswer = async (msgIndex: number) => {
+    const msg = messages[msgIndex];
+    if (!db || !profile || !activeUnit || !msg || msg.role !== 'user' || busy) {
+      return;
+    }
+    if (msg.explanation) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msg.id ? { ...m, explanationOpen: !m.explanationOpen } : m
+        )
+      );
+      return;
+    }
+
+    const prevTutor = [...messages.slice(0, msgIndex)]
+      .reverse()
+      .find((m) => m.role === 'tutor');
+
+    setActiveAction('explain');
+    setErrorBanner(null);
+    try {
+      const gemini = createGeminiService({
+        db,
+        defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
+      });
+      const res = await gemini.explainUserAnswer({
+        userMessageEn: msg.textEn,
+        previousBotMessageEn: prevTutor?.textEn,
+        contextLabel: `Unidad ${activeUnit.id}: ${activeUnit.title}`,
+        cefrLevel: profile.cefr_level,
+        existingCorrections: msg.corrections,
+      });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msg.id
+            ? { ...m, explanation: res.data, explanationOpen: true }
+            : m
+        )
+      );
+      await refresh();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo explicar tu respuesta.'
+      );
+    } finally {
+      setActiveAction(null);
+    }
+  };
+
   const handleRephraseSimpler = async () => {
     if (!db || !profile || !lastTutorMessage || busy) return;
-    setBusy(true);
+    setActiveAction('rephrase');
     setErrorBanner(null);
     try {
       const packet = await buildContextPacketFromDb(db, {
@@ -1019,6 +1527,8 @@ export default function TutorScreen() {
       const gemini = createGeminiService({
         db,
         defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
       });
       const res = await gemini.rephraseSimpler({
         packet,
@@ -1040,20 +1550,28 @@ export default function TutorScreen() {
       };
 
       setMessages((prev) => [...prev, simplerMsg]);
-      speakMessage(res.data.simpler_reply_en);
+      void appendChatHistoryEntry(db, {
+        sessionUid,
+        unitId: activeUnit?.id ?? null,
+        role: 'tutor',
+        textEn: res.data.simpler_reply_en,
+        textEsHint: res.data.tutor_reply_es_hint,
+        connectedSpeechTip: res.data.connected_speech_tip,
+      });
+      speakMessage(res.data.simpler_reply_en, undefined, simplerMsg.id);
       await refresh();
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'No se pudo reformular.'
       );
     } finally {
-      setBusy(false);
+      setActiveAction(null);
     }
   };
 
   const handleGenerateHint = async () => {
     if (!db || !profile || !lastTutorMessage || busy) return;
-    setBusy(true);
+    setActiveAction('hint');
     setErrorBanner(null);
     try {
       const packet = await buildContextPacketFromDb(db, {
@@ -1062,6 +1580,8 @@ export default function TutorScreen() {
       const gemini = createGeminiService({
         db,
         defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
       });
       const res = await gemini.generateSpeakingHint({
         packet,
@@ -1074,7 +1594,7 @@ export default function TutorScreen() {
         err instanceof Error ? err.message : 'No se pudo generar pista.'
       );
     } finally {
-      setBusy(false);
+      setActiveAction(null);
     }
   };
 
@@ -1084,7 +1604,7 @@ export default function TutorScreen() {
     setShadowingResult(null);
     setShadowingInput('');
     setShadowingTextVisible(!audioFirst);
-    setBusy(true);
+    setActiveAction('shadowing');
     setErrorBanner(null);
     try {
       const packet = await buildContextPacketFromDb(db, {
@@ -1094,10 +1614,12 @@ export default function TutorScreen() {
       const gemini = createGeminiService({
         db,
         defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
       });
       const res = await gemini.generateShadowingPhrase(packet);
       setShadowingPhrase(res.data);
-      speakMessage(res.data.phrase_en);
+      speakMessage(res.data.phrase_en, undefined, 'shadowing_phrase');
       await refresh();
     } catch (err) {
       setErrorBanner(
@@ -1106,7 +1628,7 @@ export default function TutorScreen() {
           : 'No se pudo generar frase Shadowing.'
       );
     } finally {
-      setBusy(false);
+      setActiveAction(null);
     }
   };
 
@@ -1118,137 +1640,106 @@ export default function TutorScreen() {
       >
         <View style={styles.header}>
           <View style={styles.headerTop}>
-            <View style={styles.levelBadge}>
-              <Text style={styles.levelText}>
-                {profile?.cefr_level ?? 'A0'}
+            <View
+              style={[
+                styles.levelBadge,
+                reviewUnit && !activeDrillMistake && styles.levelBadgeReview,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.levelText,
+                  reviewUnit && !activeDrillMistake && styles.levelTextReview,
+                ]}
+              >
+                {activeUnit?.cefr_level ?? profile?.cefr_level ?? 'A0'}
               </Text>
             </View>
             <View style={styles.headerTitleBox}>
-              <Text style={styles.unitTag}>
+              <Text style={styles.unitTag} numberOfLines={1}>
                 {activeDrillMistake
-                  ? `Recuerdo Activo Oral · ${activeDrillMistake.category.toUpperCase()}`
+                  ? `Recuerdo oral · ${activeDrillMistake.category.toUpperCase()}`
                   : reviewUnit
-                    ? `Modo repaso · ${reviewUnit.id}`
+                    ? `Repaso ${reviewUnit.cefr_level} · ${reviewUnit.id}`
                     : activeUnit
                       ? `${activeUnit.id} · ${baseAccent}`
                       : 'Sin unidad'}
               </Text>
               <Text style={styles.unitTitle} numberOfLines={1}>
                 {activeDrillMistake
-                  ? 'Práctica Pimsleur de memoria (sin respuesta previa)'
+                  ? 'Práctica Pimsleur de memoria'
                   : activeUnit?.title ?? 'Cargando...'}
               </Text>
             </View>
 
-            {messages.length >= 2 && !activeDrillMistake ? (
-              <Pressable
-                style={styles.closeSessionBtn}
-                disabled={busy}
-                onPress={() =>
-                  void finalizeCurrentSession({
-                    rotateSession: true,
-                    silent: false,
-                  })
-                }
-              >
-                <Ionicons name="save-outline" size={14} color={COLORS.warning} />
-                <Text style={styles.closeSessionText}>Resumir</Text>
-              </Pressable>
-            ) : null}
+            <Text style={styles.progressText}>
+              {reviewUnit && !activeDrillMistake
+                ? `${Math.min(reviewTurn, REVIEW_MAX_TURNS)}/${REVIEW_MAX_TURNS}`
+                : `${activeUnit?.mastery_score ?? 0}/100`}
+            </Text>
 
             <Pressable
               style={[
-                styles.shadowingToggle,
-                shadowingOpen && styles.shadowingToggleActive,
+                styles.headerIconBtn,
+                (!lastTutorMessage ||
+                  (loadingTtsId !== null && loadingTtsId !== 'repeat_last')) &&
+                  styles.sendBtnDisabled,
               ]}
-              onPress={() => {
-                if (shadowingOpen) {
-                  setShadowingOpen(false);
-                } else {
-                  void handleStartShadowing();
-                }
-              }}
-            >
-              <Ionicons
-                name="repeat-outline"
-                size={16}
-                color={shadowingOpen ? COLORS.bg : COLORS.accent}
-              />
-              <Text
-                style={[
-                  styles.shadowingToggleText,
-                  shadowingOpen && styles.shadowingToggleTextActive,
-                ]}
-              >
-                Shadowing
-              </Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.progressRow}>
-            <View style={styles.track}>
-              <View
-                style={[
-                  styles.fill,
-                  {
-                    width: `${activeUnit?.mastery_score ?? 0}%`,
-                    backgroundColor: isChallengeActive
-                      ? COLORS.warning
-                      : COLORS.accent,
-                  },
-                ]}
-              />
-            </View>
-            <Text style={styles.progressText}>
-              {activeUnit?.mastery_score ?? 0}/100
-              {isChallengeActive ? ' · Roleplay TBLT' : ''}
-            </Text>
-          </View>
-
-          <View style={styles.speedBar}>
-            <View style={styles.speedGroup}>
-              {ALLOWED_SPEECH_RATES.map((rate) => {
-                const active = Math.abs(speechRate - rate) < 0.03;
-                return (
-                  <Pressable
-                    key={rate}
-                    style={[
-                      styles.speedPill,
-                      active && styles.speedPillActive,
-                    ]}
-                    onPress={() => void handleSpeedPreset(rate)}
-                  >
-                    <Text
-                      style={[
-                        styles.speedPillText,
-                        active && styles.speedPillTextActive,
-                      ]}
-                    >
-                      {rate}x
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <Text style={styles.voiceBadgeText} numberOfLines={1}>
-              {voiceBadge}
-            </Text>
-
-            <Pressable
-              style={styles.repeatLastBtn}
-              disabled={!lastTutorMessage}
+              disabled={
+                !lastTutorMessage ||
+                (loadingTtsId !== null && loadingTtsId !== 'repeat_last')
+              }
               onPress={() =>
-                lastTutorMessage && replayMessage(lastTutorMessage.textEn)
+                lastTutorMessage &&
+                replayMessage(lastTutorMessage.textEn, undefined, 'repeat_last')
               }
             >
-              <Ionicons
-                name="volume-high-outline"
-                size={15}
-                color={COLORS.accent}
-              />
-              <Text style={styles.repeatLastText}>Repetir último</Text>
+              {loadingTtsId === 'repeat_last' ? (
+                <ActivityIndicator size="small" color={colors.accentText} />
+              ) : (
+                <Ionicons
+                  name={
+                    playingTtsId === 'repeat_last'
+                      ? 'stop-circle-outline'
+                      : 'volume-high-outline'
+                  }
+                  size={18}
+                  color={colors.textButtonNeutral}
+                />
+              )}
             </Pressable>
+
+            <Pressable
+              style={[
+                styles.headerIconBtn,
+                shadowingOpen && styles.headerIconBtnActive,
+              ]}
+              onPress={() => setOptionsSheetOpen(true)}
+            >
+              <Ionicons
+                name="ellipsis-horizontal"
+                size={18}
+                color={shadowingOpen ? colors.onAccent : colors.textButtonNeutral}
+              />
+            </Pressable>
+          </View>
+
+          <View style={styles.track}>
+            <View
+              style={[
+                styles.fill,
+                {
+                  width:
+                    reviewUnit && !activeDrillMistake
+                      ? `${Math.min(100, Math.round((reviewTurn / REVIEW_MAX_TURNS) * 100))}%`
+                      : `${activeUnit?.mastery_score ?? 0}%`,
+                  backgroundColor:
+                    reviewUnit || isChallengeActive
+                      ? colors.warning
+                      : colors.accent,
+                },
+              ]}
+            />
           </View>
         </View>
 
@@ -1291,7 +1782,9 @@ export default function TutorScreen() {
         {reviewUnit && !activeDrillMistake ? (
           <View style={styles.reviewBanner}>
             <Text style={styles.reviewText}>
-              Repasando unidad dominada: {reviewUnit.id} ({reviewUnit.title})
+              Repasando {reviewUnit.id} ({reviewUnit.title}) · Nivel{' '}
+              {reviewUnit.cefr_level} · Turno{' '}
+              {Math.min(reviewTurn, REVIEW_MAX_TURNS)}/{REVIEW_MAX_TURNS}
             </Text>
             <Pressable
               style={styles.exitSpecialBtn}
@@ -1307,7 +1800,7 @@ export default function TutorScreen() {
           <ChunksGoalBar
             chunks={sessionChunks}
             usedChunks={usedChunks}
-            onPlayExample={(ex) => speakMessage(ex)}
+            onPlayExample={(ex) => speakMessage(ex, undefined, 'chunk_example')}
           />
         ) : null}
 
@@ -1323,22 +1816,19 @@ export default function TutorScreen() {
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.chatContent}
-          onContentSizeChange={() =>
-            scrollRef.current?.scrollToEnd({ animated: true })
-          }
         >
           {!envStatus.configured ? (
             <View style={styles.infoCard}>
-              <Text style={styles.infoTitle}>Configura tu .env primero</Text>
+              <Text style={styles.infoTitle}>Configura tu clave API primero</Text>
               <Text style={styles.infoText}>
-                Falta GEMINI_API_KEY_FREE en .env para conversar con el tutor.
+                Falta configurar una clave de Gemini para conversar con el tutor.
               </Text>
               <Pressable
                 style={styles.smallActionBtn}
                 onPress={() => router.push('/env-setup')}
               >
                 <Text style={styles.smallActionText}>
-                  Ir a configuración .env
+                  Configurar clave API
                 </Text>
               </Pressable>
             </View>
@@ -1372,12 +1862,43 @@ export default function TutorScreen() {
               {shadowingPhrase ? (
                 <>
                   <Pressable
-                    style={styles.playShadowBtn}
-                    onPress={() => speakMessage(shadowingPhrase.phrase_en)}
+                    style={[
+                      styles.playShadowBtn,
+                      loadingTtsId !== null &&
+                        loadingTtsId !== 'shadowing_phrase' &&
+                        styles.sendBtnDisabled,
+                    ]}
+                    disabled={
+                      loadingTtsId !== null &&
+                      loadingTtsId !== 'shadowing_phrase'
+                    }
+                    onPress={() =>
+                      speakMessage(
+                        shadowingPhrase.phrase_en,
+                        undefined,
+                        'shadowing_phrase'
+                      )
+                    }
                   >
-                    <Ionicons name="play-circle" size={22} color={COLORS.bg} />
+                    {loadingTtsId === 'shadowing_phrase' ? (
+                      <ActivityIndicator size="small" color={colors.onAccent} />
+                    ) : (
+                      <Ionicons
+                        name={
+                          playingTtsId === 'shadowing_phrase'
+                            ? 'stop-circle'
+                            : 'play-circle'
+                        }
+                        size={22}
+                        color={colors.onAccent}
+                      />
+                    )}
                     <Text style={styles.playShadowText}>
-                      Escuchar frase modelo ({speechRate}x)
+                      {loadingTtsId === 'shadowing_phrase'
+                        ? 'Cargando audio...'
+                        : playingTtsId === 'shadowing_phrase'
+                          ? 'Detener audio'
+                          : `Escuchar frase modelo (${speechRate}x)`}
                     </Text>
                   </Pressable>
 
@@ -1427,7 +1948,7 @@ export default function TutorScreen() {
                             void handleStopAndSubmitRecording('shadowing')
                           }
                         >
-                          <Ionicons name="stop" size={16} color={COLORS.bg} />
+                          <Ionicons name="stop" size={16} color={colors.onAccent} />
                           <Text style={styles.stopSendText}>
                             Detener y evaluar audio
                           </Text>
@@ -1446,7 +1967,7 @@ export default function TutorScreen() {
                       disabled={busy || recTarget !== null}
                       onPress={() => void handleStartRecording('shadowing')}
                     >
-                      <Ionicons name="mic" size={18} color={COLORS.bg} />
+                      <Ionicons name="mic" size={18} color={colors.onAccent} />
                       <Text style={styles.shadowMicText}>
                         Grabar mi voz para Shadowing
                       </Text>
@@ -1458,15 +1979,20 @@ export default function TutorScreen() {
                     value={shadowingInput}
                     onChangeText={setShadowingInput}
                     placeholder="Opcional: escribe tu intento si prefieres no usar micro..."
-                    placeholderTextColor={COLORS.textMuted}
+                    placeholderTextColor={colors.textMuted}
                   />
                   <Pressable
-                    style={styles.evalShadowBtn}
+                    style={[
+                      styles.evalShadowBtn,
+                      (busy || !shadowingInput.trim()) && styles.sendBtnDisabled,
+                    ]}
                     disabled={busy || !shadowingInput.trim()}
                     onPress={() => void handleEvaluateShadowing()}
                   >
                     <Text style={styles.evalShadowText}>
-                      Evaluar intento escrito
+                      {activeAction === 'shadowing_eval'
+                        ? 'Evaluando intento...'
+                        : 'Evaluar intento escrito'}
                     </Text>
                   </Pressable>
 
@@ -1492,30 +2018,41 @@ export default function TutorScreen() {
                   ) : null}
                 </>
               ) : (
-                <ActivityIndicator color={COLORS.accent} />
+                <ActivityIndicator color={colors.accentText} />
               )}
             </View>
           ) : null}
 
-          {messages.length === 0 && !busy && envStatus.configured ? (
-            <View style={styles.infoCard}>
-              <Text style={styles.infoTitle}>Sesión lista</Text>
-              <Text style={styles.infoText}>
-                Pulsa abajo para iniciar el saludo hablado del tutor en{' '}
-                {activeUnit?.id ?? 'tu unidad actual'}.
-              </Text>
-              <Pressable
-                style={styles.smallActionBtn}
-                onPress={() => void startNormalOrReviewSession(reviewUnit)}
-              >
-                <Text style={styles.smallActionText}>
-                  Iniciar sesión por voz
+          {messages.length === 0 && envStatus.configured ? (
+            busy ? (
+              <View style={styles.infoCard}>
+                <ActivityIndicator size="small" color={colors.accentText} />
+                <Text style={styles.infoTitle}>Conectando con tu tutor...</Text>
+                <Text style={styles.infoText}>
+                  Preparando la sesión hablada para{' '}
+                  {activeUnit?.id ?? 'tu unidad actual'}.
                 </Text>
-              </Pressable>
-            </View>
+              </View>
+            ) : (
+              <View style={styles.infoCard}>
+                <Text style={styles.infoTitle}>Sesión lista</Text>
+                <Text style={styles.infoText}>
+                  Pulsa abajo para iniciar el saludo hablado del tutor en{' '}
+                  {activeUnit?.id ?? 'tu unidad actual'}.
+                </Text>
+                <Pressable
+                  style={styles.smallActionBtn}
+                  onPress={() => void startNormalOrReviewSession(reviewUnit)}
+                >
+                  <Text style={styles.smallActionText}>
+                    Iniciar sesión por voz
+                  </Text>
+                </Pressable>
+              </View>
+            )
           ) : null}
 
-          {messages.map((msg) => (
+          {messages.map((msg, idx) => (
             <View key={msg.id} style={styles.msgGroup}>
               <View
                 style={[
@@ -1528,15 +2065,29 @@ export default function TutorScreen() {
                     <Ionicons
                       name="ear-outline"
                       size={18}
-                      color={COLORS.accent}
+                      color={colors.accentText}
                     />
                     <Text style={styles.hiddenAudioText}>
                       Modo Oído primero: escucha el audio antes de leer el
                       texto.
                     </Text>
                   </View>
+                ) : msg.role === 'tutor' ? (
+                  <InteractiveBotText
+                    text={msg.textEn}
+                    vocabHighlights={msg.vocabHighlights}
+                    extraGlossary={sessionChunks.map((c) => ({
+                      phrase: c.chunk,
+                      translationEs: c.meaning_es,
+                      noteEs: c.example_en,
+                    }))}
+                  />
                 ) : (
-                  <Text style={styles.bubbleText}>{msg.textEn}</Text>
+                  <InteractiveUserText
+                    text={msg.textEn}
+                    wordCorrections={msg.wordCorrections}
+                    corrections={msg.corrections}
+                  />
                 )}
 
                 {msg.role === 'tutor' &&
@@ -1547,18 +2098,143 @@ export default function TutorScreen() {
                   </View>
                 ) : null}
 
+                {msg.role === 'user' &&
+                !msg.textEn.startsWith('🎤 Analizando audio') ? (
+                  <View style={styles.bubbleActions}>
+                    {msg.userAudio ? (
+                      <Pressable
+                        style={[
+                          styles.bubbleBtn,
+                          loadingTtsId !== null &&
+                            loadingTtsId !== `${msg.id}:self` &&
+                            styles.sendBtnDisabled,
+                        ]}
+                        disabled={
+                          loadingTtsId !== null &&
+                          loadingTtsId !== `${msg.id}:self`
+                        }
+                        onPress={() => void playUserClip(msg)}
+                      >
+                        <Ionicons
+                          name={
+                            playingTtsId === `${msg.id}:self`
+                              ? 'stop-circle-outline'
+                              : 'mic-outline'
+                          }
+                          size={14}
+                          color={colors.success}
+                        />
+                        <Text
+                          style={[
+                            styles.bubbleBtnText,
+                            { color: colors.success },
+                          ]}
+                        >
+                          {playingTtsId === `${msg.id}:self`
+                            ? 'Detener'
+                            : 'Mi voz'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    <Pressable
+                      style={[
+                        styles.bubbleBtn,
+                        loadingTtsId !== null &&
+                          loadingTtsId !== `${msg.id}:tts` &&
+                          styles.sendBtnDisabled,
+                      ]}
+                      disabled={
+                        loadingTtsId !== null &&
+                        loadingTtsId !== `${msg.id}:tts`
+                      }
+                      onPress={() =>
+                        speakMessage(msg.textEn, undefined, `${msg.id}:tts`)
+                      }
+                    >
+                      {loadingTtsId === `${msg.id}:tts` ? (
+                        <ActivityIndicator size="small" color={colors.accentText} />
+                      ) : (
+                        <Ionicons
+                          name={
+                            playingTtsId === `${msg.id}:tts`
+                              ? 'stop-circle-outline'
+                              : 'volume-medium-outline'
+                          }
+                          size={14}
+                          color={colors.accentText}
+                        />
+                      )}
+                      <Text style={styles.bubbleBtnText}>
+                        {loadingTtsId === `${msg.id}:tts`
+                          ? 'Cargando...'
+                          : playingTtsId === `${msg.id}:tts`
+                            ? 'Detener'
+                            : 'Escuchar ejemplo'}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      style={styles.bubbleBtn}
+                      disabled={busy}
+                      onPress={() => void handleExplainAnswer(idx)}
+                    >
+                      {activeAction === 'explain' ? (
+                        <ActivityIndicator size="small" color={colors.accentText} />
+                      ) : (
+                        <Ionicons
+                          name="help-circle-outline"
+                          size={14}
+                          color={colors.accentText}
+                        />
+                      )}
+                      <Text style={styles.bubbleBtnText}>
+                        {msg.explanation
+                          ? msg.explanationOpen
+                            ? 'Ocultar explicación'
+                            : 'Ver explicación'
+                          : 'Explicar mi respuesta'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+
                 {msg.role === 'tutor' ? (
                   <View style={styles.bubbleActions}>
                     <Pressable
-                      style={styles.bubbleBtn}
-                      onPress={() => speakMessage(msg.textEn)}
+                      style={[
+                        styles.bubbleBtn,
+                        loadingTtsId !== null &&
+                          loadingTtsId !== msg.id &&
+                          styles.sendBtnDisabled,
+                      ]}
+                      disabled={
+                        loadingTtsId !== null && loadingTtsId !== msg.id
+                      }
+                      onPress={() =>
+                        speakMessage(msg.textEn, undefined, msg.id)
+                      }
                     >
-                      <Ionicons
-                        name="volume-medium-outline"
-                        size={14}
-                        color={COLORS.accent}
-                      />
-                      <Text style={styles.bubbleBtnText}>Escuchar</Text>
+                      {loadingTtsId === msg.id ? (
+                        <ActivityIndicator size="small" color={colors.accentText} />
+                      ) : (
+                        <Ionicons
+                          name={
+                            playingTtsId === msg.id
+                              ? 'stop-circle-outline'
+                              : 'volume-medium-outline'
+                          }
+                          size={14}
+                          color={colors.accentText}
+                        />
+                      )}
+                      <Text style={styles.bubbleBtnText}>
+                        {loadingTtsId === msg.id
+                          ? 'Cargando...'
+                          : playingTtsId === msg.id
+                            ? 'Detener'
+                            : 'Escuchar'}
+                      </Text>
                     </Pressable>
 
                     <Pressable
@@ -1570,7 +2246,7 @@ export default function TutorScreen() {
                           msg.revealedText ? 'eye-off-outline' : 'eye-outline'
                         }
                         size={14}
-                        color={COLORS.textPrimary}
+                        color={colors.textPrimary}
                       />
                       <Text style={styles.bubbleBtnText}>
                         {msg.revealedText ? 'Ocultar texto' : 'Ver texto'}
@@ -1585,7 +2261,7 @@ export default function TutorScreen() {
                         <Ionicons
                           name="language-outline"
                           size={14}
-                          color={COLORS.textSecondary}
+                          color={colors.textSecondary}
                         />
                         <Text style={styles.bubbleBtnText}>
                           {msg.revealedTranslation ? 'Ocultar ES' : 'Traducir'}
@@ -1595,6 +2271,20 @@ export default function TutorScreen() {
                   </View>
                 ) : null}
               </View>
+
+              {msg.role === 'user' && msg.explanation && msg.explanationOpen ? (
+                <ExplainAnswerPanel
+                  explanation={msg.explanation}
+                  onSpeakNatural={(txt) => speakMessage(txt)}
+                  onClose={() =>
+                    setMessages((prev) =>
+                      prev.map((m) =>
+                        m.id === msg.id ? { ...m, explanationOpen: false } : m
+                      )
+                    )
+                  }
+                />
+              ) : null}
 
               {msg.role === 'tutor' ? (
                 <FeedbackCard
@@ -1644,25 +2334,45 @@ export default function TutorScreen() {
         <View style={styles.footer}>
           <View style={styles.rescueRow}>
             <Pressable
-              style={styles.rescueBtn}
+              style={[
+                styles.rescueBtn,
+                (!lastTutorMessage || busy) && styles.sendBtnDisabled,
+              ]}
               disabled={!lastTutorMessage || busy}
               onPress={() => void handleRephraseSimpler()}
             >
-              <Ionicons
-                name="sparkles-outline"
-                size={14}
-                color={COLORS.accent}
-              />
-              <Text style={styles.rescueText}>Repite más fácil</Text>
+              {activeAction === 'rephrase' ? (
+                <ActivityIndicator size="small" color={colors.textButtonNeutral} />
+              ) : (
+                <Ionicons
+                  name="sparkles-outline"
+                  size={14}
+                  color={colors.textButtonNeutral}
+                />
+              )}
+              <Text style={styles.rescueText}>
+                {activeAction === 'rephrase'
+                  ? 'Simplificando...'
+                  : 'Repite más fácil'}
+              </Text>
             </Pressable>
 
             <Pressable
-              style={styles.rescueBtn}
+              style={[
+                styles.rescueBtn,
+                (!lastTutorMessage || busy) && styles.sendBtnDisabled,
+              ]}
               disabled={!lastTutorMessage || busy}
               onPress={() => void handleGenerateHint()}
             >
-              <Ionicons name="bulb-outline" size={14} color={COLORS.warning} />
-              <Text style={styles.rescueText}>Dame una pista</Text>
+              {activeAction === 'hint' ? (
+                <ActivityIndicator size="small" color={colors.warning} />
+              ) : (
+                <Ionicons name="bulb-outline" size={14} color={colors.textButtonNeutral} />
+              )}
+              <Text style={styles.rescueText}>
+                {activeAction === 'hint' ? 'Pensando...' : 'Dame una pista'}
+              </Text>
             </Pressable>
 
             <Pressable
@@ -1682,21 +2392,33 @@ export default function TutorScreen() {
 
           {recTarget === 'chat' ? (
             <View style={styles.recordingFooter}>
-              <AudioWaveform
-                level={recStatus.level}
-                durationMs={recStatus.durationMs}
-                label={
-                  captureMode === 'hold'
-                    ? 'Suelta para enviar'
-                    : 'Grabando respuesta'
-                }
-              />
+              <View style={styles.recordingStatusRow}>
+                <Animated.View
+                  style={[
+                    styles.recordingMicBadge,
+                    { transform: [{ scale: micPulseAnim }] },
+                  ]}
+                >
+                  <Ionicons name="mic" size={16} color={colors.onAccent} />
+                </Animated.View>
+                <View style={styles.flex}>
+                  <AudioWaveform
+                    level={recStatus.level}
+                    durationMs={recStatus.durationMs}
+                    label={
+                      captureMode === 'hold'
+                        ? 'Suelta para enviar'
+                        : 'Grabando respuesta'
+                    }
+                  />
+                </View>
+              </View>
               <View style={styles.recordingBtnRow}>
                 <Pressable
                   style={styles.stopSendBtn}
                   onPress={() => void handleStopAndSubmitRecording('chat')}
                 >
-                  <Ionicons name="send" size={16} color={COLORS.bg} />
+                  <Ionicons name="send" size={16} color={colors.onAccent} />
                   <Text style={styles.stopSendText}>Detener y enviar audio</Text>
                 </Pressable>
                 <Pressable
@@ -1724,10 +2446,8 @@ export default function TutorScreen() {
                     }
                   }}
                 >
-                  <Ionicons name="mic" size={20} color={COLORS.accent} />
-                  <Text style={styles.holdMicLabel}>
-                    Mantén pulsado para hablar
-                  </Text>
+                  <Ionicons name="mic" size={20} color={colors.onAccent} />
+                  <Text style={styles.holdMicLabel}>Mantén</Text>
                 </Pressable>
               ) : (
                 <Pressable
@@ -1735,7 +2455,7 @@ export default function TutorScreen() {
                   disabled={busy || recTarget !== null}
                   onPress={() => void handleStartRecording('chat')}
                 >
-                  <Ionicons name="mic-outline" size={22} color={COLORS.accent} />
+                  <Ionicons name="mic" size={22} color={colors.onAccent} />
                 </Pressable>
               )}
 
@@ -1744,7 +2464,7 @@ export default function TutorScreen() {
                 value={inputText}
                 onChangeText={setInputText}
                 placeholder="O escribe en inglés..."
-                placeholderTextColor={COLORS.textMuted}
+                placeholderTextColor={colors.textMuted}
                 editable={!busy}
                 onSubmitEditing={() => void handleSendTurn()}
               />
@@ -1752,39 +2472,346 @@ export default function TutorScreen() {
               <Pressable
                 style={[
                   styles.sendBtn,
-                  (!inputText.trim() || busy) && styles.sendBtnDisabled,
+                  !inputText.trim() || busy
+                    ? styles.sendBtnIdle
+                    : styles.sendBtnActive,
                 ]}
                 disabled={!inputText.trim() || busy}
                 onPress={() => void handleSendTurn()}
               >
                 {busy ? (
-                  <ActivityIndicator size="small" color={COLORS.bg} />
+                  <ActivityIndicator size="small" color={colors.onAccent} />
                 ) : (
-                  <Ionicons name="send" size={18} color={COLORS.bg} />
+                  <Ionicons
+                    name="send"
+                    size={17}
+                    color={
+                      inputText.trim() ? colors.onAccent : colors.textMuted
+                    }
+                  />
                 )}
               </Pressable>
             </View>
           )}
         </View>
       </KeyboardAvoidingView>
+
+      <Modal
+        visible={optionsSheetOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setOptionsSheetOpen(false)}
+      >
+        <Pressable
+          style={styles.sheetOverlay}
+          onPress={() => setOptionsSheetOpen(false)}
+        >
+          <Pressable style={styles.sheetCard} onPress={() => {}}>
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Opciones de sesión</Text>
+              <Pressable onPress={() => setOptionsSheetOpen(false)}>
+                <Ionicons name="close" size={20} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text style={styles.sheetLabel}>Velocidad de voz</Text>
+            <View style={styles.sheetSpeedRow}>
+              {ALLOWED_SPEECH_RATES.map((rate) => {
+                const active = Math.abs(speechRate - rate) < 0.03;
+                return (
+                  <Pressable
+                    key={rate}
+                    style={[
+                      styles.speedPill,
+                      active && styles.speedPillActive,
+                    ]}
+                    onPress={() => {
+                      void handleSpeedPreset(rate);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.speedPillText,
+                        active && styles.speedPillTextActive,
+                      ]}
+                    >
+                      {rate}x
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.sheetActions}>
+              <Pressable
+                style={[
+                  styles.sheetActionBtn,
+                  shadowingOpen && styles.sheetActionBtnActive,
+                ]}
+                disabled={busy}
+                onPress={() => {
+                  setOptionsSheetOpen(false);
+                  if (shadowingOpen) {
+                    setShadowingOpen(false);
+                  } else {
+                    void handleStartShadowing();
+                  }
+                }}
+              >
+                <Ionicons
+                  name="repeat-outline"
+                  size={18}
+                  color={shadowingOpen ? colors.onAccent : colors.accentText}
+                />
+                <Text
+                  style={[
+                    styles.sheetActionText,
+                    shadowingOpen && { color: colors.onAccent },
+                  ]}
+                >
+                  {shadowingOpen ? 'Cerrar Shadowing' : 'Practicar Shadowing'}
+                </Text>
+              </Pressable>
+
+              {messages.length >= 2 && !activeDrillMistake ? (
+                <Pressable
+                  style={styles.sheetActionBtn}
+                  disabled={busy}
+                  onPress={() => {
+                    setOptionsSheetOpen(false);
+                    void finalizeCurrentSession({
+                      rotateSession: true,
+                      silent: false,
+                    });
+                  }}
+                >
+                  <Ionicons
+                    name="save-outline"
+                    size={18}
+                    color={colors.warning}
+                  />
+                  <Text style={styles.sheetActionText}>Resumir sesión</Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                style={styles.sheetActionBtn}
+                onPress={() => {
+                  setOptionsSheetOpen(false);
+                  void openHistoryModal();
+                }}
+              >
+                <Ionicons
+                  name="calendar-outline"
+                  size={18}
+                  color={colors.textButtonNeutral}
+                />
+                <Text style={styles.sheetActionText}>Historial por días</Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.sheetMetaHint}>{voiceBadge}</Text>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        visible={historyModalOpen}
+        animationType="slide"
+        onRequestClose={() => setHistoryModalOpen(false)}
+      >
+        <SafeAreaView style={styles.historyModalSafe}>
+          <View style={styles.historyModalHeader}>
+            <View>
+              <Text style={styles.historyModalTitle}>Historial por días</Text>
+              <Text style={styles.historyModalSubtitle}>
+                Todas tus conversaciones y correcciones guardadas en local
+              </Text>
+            </View>
+            <Pressable
+              style={styles.historyCloseBtn}
+              onPress={() => setHistoryModalOpen(false)}
+            >
+              <Ionicons name="close" size={20} color={colors.textPrimary} />
+            </Pressable>
+          </View>
+
+          {historyDays.length > 0 ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.historyDaysRow}
+              style={styles.historyDaysScroller}
+            >
+              {historyDays.map((day) => {
+                const selected = day.day_key === selectedHistoryDay;
+                return (
+                  <Pressable
+                    key={day.day_key}
+                    style={[
+                      styles.historyDayChip,
+                      selected && styles.historyDayChipActive,
+                    ]}
+                    onPress={() => void selectHistoryDay(day.day_key)}
+                  >
+                    <Text
+                      style={[
+                        styles.historyDayChipText,
+                        selected && styles.historyDayChipTextActive,
+                      ]}
+                    >
+                      {formatDayChipLabel(day.day_key)} · {day.message_count}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          ) : null}
+
+          <ScrollView contentContainerStyle={styles.historyListContent}>
+            {historyLoading ? (
+              <ActivityIndicator
+                size="large"
+                color={colors.accentText}
+                style={{ marginTop: 32 }}
+              />
+            ) : historyEntries.length === 0 ? (
+              <View style={styles.infoCard}>
+                <Text style={styles.infoTitle}>Sin mensajes guardados todavía</Text>
+                <Text style={styles.infoText}>
+                  Cada turno nuevo con el tutor se guardará aquí automáticamente
+                  organizado por día.
+                </Text>
+              </View>
+            ) : (
+              historyEntries.map((entry) => {
+                const corrections = parseHistoryCorrections(
+                  entry.corrections_json
+                );
+                const showTranslation = Boolean(historyTranslatedIds[entry.id]);
+                const ttsKey = `hist-${entry.id}`;
+                return (
+                  <View key={entry.id} style={styles.msgGroup}>
+                    <View
+                      style={[
+                        styles.bubble,
+                        entry.role === 'user'
+                          ? styles.userBubble
+                          : styles.tutorBubble,
+                      ]}
+                    >
+                      <Text style={styles.historyMetaStamp}>
+                        {entry.role === 'user' ? 'Tú' : 'Tutor'} ·{' '}
+                        {entry.unit_id ?? 'General'} ·{' '}
+                        {entry.created_at.slice(11, 16)}
+                      </Text>
+                      <Text style={styles.bubbleText}>{entry.text_en}</Text>
+
+                      {entry.role === 'tutor' &&
+                      showTranslation &&
+                      entry.text_es_hint ? (
+                        <View style={styles.translationBox}>
+                          <Text style={styles.translationText}>
+                            {entry.text_es_hint}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {entry.role === 'tutor' ? (
+                        <View style={styles.bubbleActions}>
+                          <Pressable
+                            style={[
+                              styles.bubbleBtn,
+                              loadingTtsId !== null &&
+                                loadingTtsId !== ttsKey &&
+                                styles.sendBtnDisabled,
+                            ]}
+                            disabled={
+                              loadingTtsId !== null && loadingTtsId !== ttsKey
+                            }
+                            onPress={() =>
+                              speakMessage(entry.text_en, undefined, ttsKey)
+                            }
+                          >
+                            {loadingTtsId === ttsKey ? (
+                              <ActivityIndicator
+                                size="small"
+                                color={colors.accentText}
+                              />
+                            ) : (
+                              <Ionicons
+                                name={
+                                  playingTtsId === ttsKey
+                                    ? 'stop-circle-outline'
+                                    : 'volume-medium-outline'
+                                }
+                                size={14}
+                                color={colors.accentText}
+                              />
+                            )}
+                            <Text style={styles.bubbleBtnText}>
+                              {loadingTtsId === ttsKey
+                                ? 'Cargando...'
+                                : playingTtsId === ttsKey
+                                  ? 'Detener'
+                                  : 'Escuchar'}
+                            </Text>
+                          </Pressable>
+
+                          {entry.text_es_hint ? (
+                            <Pressable
+                              style={styles.bubbleBtn}
+                              onPress={() => toggleHistoryTranslation(entry.id)}
+                            >
+                              <Ionicons
+                                name="language-outline"
+                                size={14}
+                                color={colors.textSecondary}
+                              />
+                              <Text style={styles.bubbleBtnText}>
+                                {showTranslation ? 'Ocultar ES' : 'Traducir'}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+
+                    {entry.role === 'tutor' ? (
+                      <FeedbackCard
+                        corrections={corrections}
+                        pronunciationTip={entry.pronunciation_tip}
+                        ukDifference={entry.uk_difference}
+                        connectedSpeechTip={entry.connected_speech_tip}
+                        turn8MiniSummary={entry.turn_8_mini_summary}
+                      />
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
   },
   flex: {
     flex: 1,
   },
   header: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 10,
-    backgroundColor: COLORS.card,
-    borderBottomColor: COLORS.border,
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 6,
+    backgroundColor: colors.surface1,
+    borderBottomColor: colors.border,
     borderBottomWidth: 1,
     gap: 8,
   },
@@ -1794,77 +2821,52 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   levelBadge: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    backgroundColor: colors.accentSoft,
+    borderRadius: 9,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  levelBadgeReview: {
+    backgroundColor: colors.warningSoft,
   },
   levelText: {
-    color: COLORS.accent,
-    fontSize: 15,
+    color: colors.accentText,
+    fontSize: 13,
     fontWeight: '800',
+  },
+  levelTextReview: {
+    color: colors.warning,
   },
   headerTitleBox: {
     flex: 1,
   },
   unitTag: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 11,
     fontWeight: '700',
   },
   unitTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
+    color: colors.textPrimary,
+    fontSize: 13,
     fontWeight: '700',
   },
-  closeSessionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.warning,
+  headerIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  closeSessionText: {
-    color: COLORS.warning,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  shadowingToggle: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    borderColor: COLORS.accent,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    justifyContent: 'center',
   },
-  shadowingToggleActive: {
-    backgroundColor: COLORS.accent,
-  },
-  shadowingToggleText: {
-    color: COLORS.accent,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  shadowingToggleTextActive: {
-    color: COLORS.bg,
-  },
-  progressRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  headerIconBtnActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
   },
   track: {
-    flex: 1,
-    height: 6,
-    backgroundColor: COLORS.bg,
+    height: 3,
+    backgroundColor: colors.surface2,
     borderRadius: 999,
     overflow: 'hidden',
   },
@@ -1872,64 +2874,33 @@ const styles = StyleSheet.create({
     height: '100%',
   },
   progressText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 11,
     fontWeight: '700',
   },
-  speedBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-  },
-  speedGroup: {
-    flexDirection: 'row',
-    gap: 6,
-  },
   speedPill: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 999,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
   },
   speedPillActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.userBubbleBorder,
   },
   speedPillText: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
+    color: colors.textButtonNeutral,
+    fontSize: 12,
     fontWeight: '700',
   },
   speedPillTextActive: {
-    color: COLORS.accent,
-  },
-  voiceBadgeText: {
-    flex: 1,
-    textAlign: 'center',
-    color: COLORS.textSecondary,
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  repeatLastBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: COLORS.bg,
-  },
-  repeatLastText: {
-    color: COLORS.accent,
-    fontSize: 11,
-    fontWeight: '700',
+    color: colors.accentText,
   },
   drillBanner: {
-    backgroundColor: COLORS.accentSoft,
-    borderBottomColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderBottomColor: colors.accent,
     borderBottomWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 9,
@@ -1942,24 +2913,24 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   drillTitle: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 12,
     fontWeight: '800',
     flex: 1,
   },
   drillSubtitle: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 11,
     lineHeight: 16,
   },
   drillDoneText: {
-    color: COLORS.success,
+    color: colors.success,
     fontSize: 12,
     fontWeight: '700',
   },
   reviewBanner: {
-    backgroundColor: COLORS.cardElevated,
-    borderBottomColor: COLORS.border,
+    backgroundColor: colors.cardElevated,
+    borderBottomColor: colors.border,
     borderBottomWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 8,
@@ -1969,21 +2940,21 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   reviewText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 12,
     fontWeight: '600',
     flex: 1,
   },
   exitSpecialBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.bg,
+    borderColor: colors.accent,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
   exitSpecialText: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 11,
     fontWeight: '700',
   },
@@ -2003,18 +2974,18 @@ const styles = StyleSheet.create({
   },
   tutorBubble: {
     alignSelf: 'flex-start',
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.border,
     borderWidth: 1,
   },
   userBubble: {
     alignSelf: 'flex-end',
-    backgroundColor: COLORS.cardElevated,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.userBubbleBg,
+    borderColor: colors.userBubbleBorder,
     borderWidth: 1,
   },
   bubbleText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 15,
     lineHeight: 22,
   },
@@ -2022,23 +2993,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     borderRadius: 10,
     padding: 10,
   },
   hiddenAudioText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     flex: 1,
     fontStyle: 'italic',
   },
   translationBox: {
-    borderTopColor: COLORS.border,
+    borderTopColor: colors.border,
     borderTopWidth: 1,
     paddingTop: 8,
   },
   translationText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 19,
   },
@@ -2052,19 +3023,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 5,
   },
   bubbleBtnText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 12,
     fontWeight: '600',
   },
   shadowingCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.card,
+    borderColor: colors.accent,
     borderWidth: 1,
     borderRadius: 16,
     padding: 14,
@@ -2076,12 +3047,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   shadowingTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
     fontWeight: '800',
   },
   refreshShadowText: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 12,
     fontWeight: '700',
   },
@@ -2090,39 +3061,39 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 10,
     paddingVertical: 10,
   },
   playShadowText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 13,
     fontWeight: '800',
   },
   toggleShadowLink: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 12,
     fontWeight: '700',
     textAlign: 'center',
   },
   shadowGuideBox: {
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     borderRadius: 10,
     padding: 10,
     gap: 4,
   },
   shadowPhraseText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 15,
     fontWeight: '700',
   },
   shadowMarks: {
-    color: COLORS.success,
+    color: colors.success,
     fontSize: 13,
     fontWeight: '600',
   },
   shadowMeta: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     lineHeight: 17,
   },
@@ -2131,12 +3102,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: COLORS.success,
+    backgroundColor: colors.success,
     borderRadius: 10,
     paddingVertical: 11,
   },
   shadowMicText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 13,
     fontWeight: '800',
   },
@@ -2148,42 +3119,42 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   shadowInput: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 10,
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 13,
   },
   evalShadowBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.success,
+    backgroundColor: colors.bg,
+    borderColor: colors.success,
     borderWidth: 1,
     borderRadius: 10,
     paddingVertical: 9,
     alignItems: 'center',
   },
   evalShadowText: {
-    color: COLORS.success,
+    color: colors.success,
     fontSize: 12,
     fontWeight: '700',
   },
   shadowResultBox: {
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
     borderRadius: 10,
     padding: 10,
     gap: 4,
   },
   shadowScore: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 13,
     fontWeight: '800',
   },
   infoCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 14,
     padding: 16,
@@ -2191,55 +3162,55 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
   },
   infoTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 15,
     fontWeight: '700',
   },
   infoText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 19,
   },
   smallActionBtn: {
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 10,
     paddingHorizontal: 14,
     paddingVertical: 9,
   },
   smallActionText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 13,
     fontWeight: '800',
   },
   bannerInfo: {
-    backgroundColor: COLORS.accentSoft,
+    backgroundColor: colors.accentSoft,
     borderRadius: 10,
     padding: 10,
   },
   bannerInfoText: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 13,
     fontWeight: '600',
   },
   bannerError: {
-    backgroundColor: COLORS.dangerSoft,
+    backgroundColor: colors.dangerSoft,
     borderRadius: 10,
     padding: 10,
   },
   bannerErrorText: {
-    color: COLORS.danger,
+    color: colors.danger,
     fontSize: 13,
     fontWeight: '600',
   },
   hintDrawer: {
-    backgroundColor: COLORS.cardElevated,
-    borderTopColor: COLORS.border,
+    backgroundColor: colors.cardElevated,
+    borderTopColor: colors.border,
     borderTopWidth: 1,
     padding: 12,
     gap: 8,
   },
   hintTip: {
-    color: COLORS.warning,
+    color: colors.warning,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -2249,24 +3220,24 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   hintChip: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.bg,
+    borderColor: colors.accent,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
   hintChipText: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 12,
     fontWeight: '600',
   },
   footer: {
-    backgroundColor: COLORS.card,
-    borderTopColor: COLORS.border,
+    backgroundColor: colors.surface1,
+    borderTopColor: colors.border,
     borderTopWidth: 1,
-    padding: 12,
-    gap: 10,
+    padding: 10,
+    gap: 8,
   },
   rescueRow: {
     flexDirection: 'row',
@@ -2278,38 +3249,51 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 999,
-    paddingVertical: 7,
+    paddingVertical: 6,
     paddingHorizontal: 6,
   },
   rescueText: {
-    color: COLORS.textPrimary,
+    color: colors.textButtonNeutral,
     fontSize: 11,
-    fontWeight: '700',
+    fontWeight: '600',
   },
   modeToggleBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 6,
     justifyContent: 'center',
   },
   modeToggleBtnActive: {
-    borderColor: COLORS.accent,
-    backgroundColor: COLORS.accentSoft,
+    borderColor: colors.userBubbleBorder,
+    backgroundColor: colors.accentSoft,
   },
   modeToggleText: {
-    color: COLORS.accent,
+    color: colors.textButtonNeutral,
     fontSize: 11,
-    fontWeight: '700',
+    fontWeight: '600',
   },
   recordingFooter: {
     gap: 8,
+  },
+  recordingStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  recordingMicBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   recordingBtnRow: {
     flexDirection: 'row',
@@ -2321,25 +3305,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    backgroundColor: COLORS.danger,
+    backgroundColor: colors.accent,
     borderRadius: 12,
     paddingVertical: 11,
   },
   stopSendText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontSize: 13,
     fontWeight: '800',
   },
   cancelRecBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 12,
     paddingHorizontal: 14,
     justifyContent: 'center',
   },
   cancelRecText: {
-    color: COLORS.textSecondary,
+    color: colors.textButtonNeutral,
     fontSize: 13,
     fontWeight: '700',
   },
@@ -2349,33 +3333,31 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   manualMicBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
-    borderWidth: 1,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
   manualMicBtnWide: {
     width: 'auto',
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     flexDirection: 'row',
     gap: 6,
   },
   holdMicLabel: {
-    color: COLORS.accent,
+    color: colors.onAccent,
     fontSize: 12,
     fontWeight: '700',
   },
   textInput: {
     flex: 1,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 12,
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 14,
@@ -2384,11 +3366,171 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 12,
-    backgroundColor: COLORS.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  sendBtnIdle: {
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
+    borderWidth: 1,
+  },
+  sendBtnActive: {
+    backgroundColor: colors.accent,
+  },
   sendBtnDisabled: {
     opacity: 0.45,
+  },
+  sheetOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+  },
+  sheetCard: {
+    backgroundColor: colors.surface1,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+    padding: 18,
+    gap: 12,
+  },
+  sheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sheetTitle: {
+    color: colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  sheetLabel: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  sheetSpeedRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  sheetActions: {
+    gap: 8,
+    marginTop: 4,
+  },
+  sheetActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  sheetActionBtnActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  sheetActionText: {
+    color: colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  sheetMetaHint: {
+    color: colors.textMuted,
+    fontSize: 11,
+    textAlign: 'center',
+  },
+  historyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  historyBtnText: {
+    color: colors.accentText,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  historyModalSafe: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  historyModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    backgroundColor: colors.card,
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
+    gap: 12,
+  },
+  historyModalTitle: {
+    color: colors.textPrimary,
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  historyModalSubtitle: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  historyCloseBtn: {
+    padding: 8,
+    borderRadius: 999,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+  },
+  historyDaysScroller: {
+    maxHeight: 54,
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
+    backgroundColor: colors.card,
+  },
+  historyDaysRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+    alignItems: 'center',
+  },
+  historyDayChip: {
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  historyDayChipActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  historyDayChipText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  historyDayChipTextActive: {
+    color: colors.accentText,
+  },
+  historyListContent: {
+    padding: 16,
+    gap: 12,
+    paddingBottom: 32,
+  },
+  historyMetaStamp: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    marginBottom: 4,
   },
 });

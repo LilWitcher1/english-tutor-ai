@@ -4,6 +4,8 @@ import type { CurriculumUnit } from './types';
 export const CHUNK_GOAL_TARGET = 2;
 export const ROLEPLAY_MIN_TURNS = 6;
 export const ROLEPLAY_MAX_TURNS = 8;
+export const REVIEW_MIN_TURNS = 5;
+export const REVIEW_MAX_TURNS = 6;
 export const PIMSLEUR_DRILL_MIN_TURNS = 3;
 export const PIMSLEUR_DRILL_MAX_TURNS = 5;
 export const PIMSLEUR_DRILL_PASS_TARGET = 3;

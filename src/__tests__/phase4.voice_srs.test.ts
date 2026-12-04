@@ -46,6 +46,7 @@ import {
 } from '../services/audioUtils';
 import {
   createGeminiService,
+  resetFreeKeyCooldownForTests,
   type InteractionTtsParams,
   type InteractionTtsResponseLike,
 } from '../services/geminiService';
@@ -82,6 +83,7 @@ describe('Phase 4 — Manual Audio, Hybrid TTS, SRS Engine & Session Lifecycle (
   }
 
   afterEach(() => {
+    resetFreeKeyCooldownForTests();
     resetTtsDependencies();
     clearTtsAudioCache();
     while (openDbs.length > 0) {
@@ -130,7 +132,7 @@ describe('Phase 4 — Manual Audio, Hybrid TTS, SRS Engine & Session Lifecycle (
     const upgraded = await getProfile(db);
     assert.equal(upgraded.xp, 320);
     assert.equal(upgraded.cefr_level, 'B2');
-    assert.equal(upgraded.tts_engine, 'gemini_tts');
+    assert.equal(upgraded.tts_engine, 'local_speech');
     assert.equal(upgraded.gemini_tts_voice, 'Kore');
 
     const modified = await updateProfileSettings(db, {

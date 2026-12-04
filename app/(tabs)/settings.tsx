@@ -13,13 +13,16 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { ApiKeyManagerCard } from '../../src/components/ApiKeyManagerCard';
 import { BudgetGauge } from '../../src/components/BudgetGauge';
+import { DriveSyncCard } from '../../src/components/DriveSyncCard';
 import { TutorAvatar } from '../../src/components/TutorAvatar';
-import { getEnvStatus, type GeminiModelId } from '../../src/config/env';
+import type { GeminiModelId } from '../../src/config/env';
 import { useDb } from '../../src/db/DbProvider';
 import { updateProfileSettings } from '../../src/db/repositories/profileRepo';
 import { AVATAR_STYLE_OPTIONS } from '../../src/domain/avatarConfig';
 import type {
+  ApiKeyMode,
   AvatarState,
   BaseAccent,
   CorrectionStrictness,
@@ -41,7 +44,12 @@ import {
   replayLastTutorAudio,
   speakTutorText,
 } from '../../src/services/ttsService';
-import { COLORS } from '../../src/theme/colors';
+import {
+  APP_THEME_LIST,
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../../src/theme/colors';
 
 const STRICTNESS_OPTIONS: Array<{
   value: CorrectionStrictness;
@@ -68,24 +76,34 @@ const TTS_ENGINE_OPTIONS: Array<{
   hint: string;
 }> = [
   {
-    value: 'gemini_tts',
-    label: 'Voz IA Nativa (Recomendada)',
-    hint: 'Gemini TTS en inglés americano + caché local y respaldo offline.',
+    value: 'local_speech',
+    label: 'Voz nativa Android / BookFusion (Instantánea · 0 € · Recomendada)',
+    hint: 'Respuesta inmediata y 0 € de API. Prioriza voces BookFusion y Google neurales instaladas.',
   },
   {
-    value: 'local_speech',
-    label: 'Voz local gratuita (Offline)',
-    hint: 'expo-speech 100 % en el dispositivo (0 € y sin llamadas de red).',
+    value: 'gemini_tts',
+    label: 'Voz IA Gemini (Nube · caché en disco · más lenta)',
+    hint: 'Genera WAV en la nube (tarda varios segundos la 1ª vez y se guarda en caché hasta 60 audios).',
   },
+];
+
+const KEY_MODE_OPTIONS: Array<{
+  value: ApiKeyMode;
+  label: string;
+}> = [
+  { value: 'free_first', label: 'Free → Paid' },
+  { value: 'paid_only', label: 'Solo Paid (Rápido)' },
+  { value: 'free_only', label: 'Solo Free (0 €)' },
 ];
 
 const SAMPLE_PREVIEW_TEXT =
   "Hey there! Let's practice natural American English together at your pace.";
 
 export default function SettingsScreen() {
+  const { themeId, colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const router = useRouter();
-  const { db, profile, monthlyUsage, refresh } = useDb();
-  const envStatus = getEnvStatus();
+  const { db, profile, monthlyUsage, envStatus, refresh } = useDb();
 
   const [extraDraft, setExtraDraft] = useState(
     profile?.extra_tutor_instructions ?? ''
@@ -102,7 +120,9 @@ export default function SettingsScreen() {
   const [previewEmotion, setPreviewEmotion] = useState<TutorEmotion>('happy');
   const [previewState, setPreviewState] = useState<AvatarState>('idle');
 
-  const ttsEngine: TtsEngine = profile?.tts_engine ?? 'gemini_tts';
+  const ttsEngine: TtsEngine = profile?.tts_engine ?? 'local_speech';
+  const apiKeyMode: ApiKeyMode = profile?.api_key_mode ?? 'free_first';
+  const allowPaidTts = profile?.allow_paid_tts ?? false;
   const avatarEnabled = profile?.avatar_enabled ?? true;
   const avatarStyle = profile?.avatar_style ?? 'alex';
   const baseAccent: BaseAccent = profile?.base_accent ?? 'en-US';
@@ -112,6 +132,16 @@ export default function SettingsScreen() {
   useEffect(() => {
     setExtraDraft(profile?.extra_tutor_instructions ?? '');
   }, [profile?.extra_tutor_instructions]);
+
+  const reloadLocalVoices = async (accent: BaseAccent = baseAccent) => {
+    setLoadingVoices(true);
+    try {
+      const voices = await listLocalEnglishVoices(accent);
+      setLocalVoices(voices);
+    } finally {
+      setLoadingVoices(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -158,6 +188,8 @@ export default function SettingsScreen() {
           ? createGeminiService({
               db,
               defaultModel: profile?.preferred_model ?? envStatus.activeModel,
+              keyMode: apiKeyMode,
+              allowPaidTts,
             })
           : null;
 
@@ -322,6 +354,75 @@ export default function SettingsScreen() {
         <Text style={styles.title}>Ajustes del Tutor y Consumo</Text>
 
         <View style={styles.card}>
+          <Text style={styles.cardTitle}>Tema y entorno gráfico</Text>
+          <Text style={styles.cardSubtitle}>
+            Elige entre los diseños de Stitch o recupera Classic Old. Se aplica
+            al instante en toda la app y se guarda en tu perfil.
+          </Text>
+          <View style={styles.themeGrid}>
+            {APP_THEME_LIST.map((theme) => {
+              const selected = themeId === theme.id;
+              return (
+                <Pressable
+                  key={theme.id}
+                  style={[
+                    styles.themeCard,
+                    selected && styles.themeCardActive,
+                  ]}
+                  onPress={() => void applyPatch({ app_theme: theme.id })}
+                >
+                  <View style={styles.themeCardTop}>
+                    <View
+                      style={[
+                        styles.themeSwatch,
+                        {
+                          backgroundColor: theme.colors.bg,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.themeSwatchSurface,
+                          { backgroundColor: theme.colors.surface1 },
+                        ]}
+                      />
+                      <View
+                        style={[
+                          styles.themeSwatchDot,
+                          { backgroundColor: theme.colors.accent },
+                        ]}
+                      />
+                    </View>
+                    <View style={styles.themeTitleWrap}>
+                      <Text
+                        style={[
+                          styles.themeTitle,
+                          selected && styles.segmentTextActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {theme.label}
+                      </Text>
+                      <Text style={styles.themeBadge}>
+                        {selected
+                          ? 'Activo'
+                          : theme.mode === 'dark'
+                            ? 'Oscuro'
+                            : 'Claro'}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.themeDesc} numberOfLines={2}>
+                    {theme.subtitleEs}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={styles.card}>
           <Text style={styles.cardTitle}>Motor de voz del tutor (Híbrido)</Text>
           <View style={styles.engineColumn}>
             {TTS_ENGINE_OPTIONS.map((opt) => {
@@ -342,7 +443,7 @@ export default function SettingsScreen() {
                     <Ionicons
                       name={active ? 'radio-button-on' : 'radio-button-off'}
                       size={18}
-                      color={active ? COLORS.accent : COLORS.textSecondary}
+                      color={active ? colors.accentText : colors.textSecondary}
                     />
                     <Text
                       style={[
@@ -360,92 +461,148 @@ export default function SettingsScreen() {
           </View>
 
           <View style={styles.voicePickerBlock}>
-            <Text style={styles.subLabel}>
-              {ttsEngine === 'gemini_tts'
-                ? 'Voz nativa de Gemini (Inglés americano)'
-                : 'Voz local del dispositivo (en-US)'}
-            </Text>
+            <View style={styles.voicePickerHeaderRow}>
+              <Text style={styles.subLabel}>
+                {ttsEngine === 'gemini_tts'
+                  ? 'Voz nativa de Gemini (Inglés americano)'
+                  : 'Voz local del dispositivo (en-US)'}
+              </Text>
+              {ttsEngine === 'local_speech' ? (
+                <Pressable
+                  style={styles.reloadVoicesBtn}
+                  disabled={loadingVoices}
+                  onPress={() => void reloadLocalVoices()}
+                >
+                  {loadingVoices ? (
+                    <ActivityIndicator size="small" color={colors.accentText} />
+                  ) : (
+                    <Ionicons
+                      name="refresh-outline"
+                      size={14}
+                      color={colors.accentText}
+                    />
+                  )}
+                  <Text style={styles.reloadVoicesText}>
+                    {loadingVoices ? 'Cargando...' : 'Recargar voces'}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
 
             {ttsEngine === 'gemini_tts' ? (
-              <View style={styles.voiceGrid}>
-                {GEMINI_TTS_VOICES.map((voice) => {
-                  const selected = geminiVoice === voice.id;
-                  return (
-                    <Pressable
-                      key={voice.id}
-                      style={[
-                        styles.voiceChip,
-                        selected && styles.voiceChipActive,
-                      ]}
-                      onPress={() =>
-                        void applyPatch({ gemini_tts_voice: voice.id })
-                      }
-                    >
-                      <Text
+              <>
+                <View style={styles.voiceGrid}>
+                  {GEMINI_TTS_VOICES.map((voice) => {
+                    const selected = geminiVoice === voice.id;
+                    return (
+                      <Pressable
+                        key={voice.id}
                         style={[
-                          styles.voiceChipName,
-                          selected && styles.segmentTextActive,
+                          styles.voiceChip,
+                          selected && styles.voiceChipActive,
                         ]}
+                        onPress={() =>
+                          void applyPatch({ gemini_tts_voice: voice.id })
+                        }
                       >
-                        {voice.label}
-                      </Text>
-                      <Text style={styles.voiceChipTone} numberOfLines={1}>
-                        {voice.tone}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                        <Text
+                          style={[
+                            styles.voiceChipName,
+                            selected && styles.segmentTextActive,
+                          ]}
+                        >
+                          {voice.label}
+                        </Text>
+                        <Text style={styles.voiceChipTone} numberOfLines={1}>
+                          {voice.tone}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <View style={styles.switchRow}>
+                  <View style={styles.switchTextWrap}>
+                    <Text style={styles.switchLabel}>
+                      Permitir usar clave Paid para Voz IA
+                    </Text>
+                    <Text style={styles.cardSubtitle}>
+                      Desactivado por defecto para no gastar créditos de pago si
+                      Free falla o está en 429 (usa voz local 0 € en su lugar).
+                    </Text>
+                  </View>
+                  <Switch
+                    value={allowPaidTts}
+                    onValueChange={(v) =>
+                      void applyPatch({ allow_paid_tts: v })
+                    }
+                    trackColor={{ false: colors.border, true: colors.accent }}
+                  />
+                </View>
+              </>
             ) : loadingVoices ? (
-              <ActivityIndicator color={COLORS.accent} />
+              <ActivityIndicator color={colors.accent} />
             ) : (
-              <View style={styles.voiceGrid}>
-                <Pressable
-                  style={[
-                    styles.voiceChip,
-                    localVoiceId === null && styles.voiceChipActive,
-                  ]}
-                  onPress={() => void applyPatch({ tts_voice_id: null })}
-                >
-                  <Text
+              <>
+                <View style={styles.voiceGrid}>
+                  <Pressable
                     style={[
-                      styles.voiceChipName,
-                      localVoiceId === null && styles.segmentTextActive,
+                      styles.voiceChip,
+                      localVoiceId === null && styles.voiceChipActive,
                     ]}
+                    onPress={() => void applyPatch({ tts_voice_id: null })}
                   >
-                    Automática (Mejor en-US)
-                  </Text>
-                  <Text style={styles.voiceChipTone}>Selección inteligente</Text>
-                </Pressable>
-                {localVoices.slice(0, 8).map((v) => {
-                  const selected = localVoiceId === v.identifier;
-                  return (
-                    <Pressable
-                      key={v.identifier}
+                    <Text
                       style={[
-                        styles.voiceChip,
-                        selected && styles.voiceChipActive,
+                        styles.voiceChipName,
+                        localVoiceId === null && styles.segmentTextActive,
                       ]}
-                      onPress={() =>
-                        void applyPatch({ tts_voice_id: v.identifier })
-                      }
                     >
-                      <Text
+                      Automática (Mejor en-US)
+                    </Text>
+                    <Text style={styles.voiceChipTone}>Selección inteligente</Text>
+                  </Pressable>
+                  {localVoices.slice(0, 8).map((v) => {
+                    const selected = localVoiceId === v.identifier;
+                    return (
+                      <Pressable
+                        key={v.identifier}
                         style={[
-                          styles.voiceChipName,
-                          selected && styles.segmentTextActive,
+                          styles.voiceChip,
+                          selected && styles.voiceChipActive,
                         ]}
-                        numberOfLines={1}
+                        onPress={() =>
+                          void applyPatch({ tts_voice_id: v.identifier })
+                        }
                       >
-                        {v.name || v.identifier}
-                      </Text>
-                      <Text style={styles.voiceChipTone} numberOfLines={1}>
-                        {v.language} · {v.quality ?? 'Default'}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                        <Text
+                          style={[
+                            styles.voiceChipName,
+                            selected && styles.segmentTextActive,
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {v.name || v.identifier}
+                        </Text>
+                        <Text style={styles.voiceChipTone} numberOfLines={1}>
+                          {v.language} · {v.quality ?? 'Default'}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <View style={styles.localVoiceTipBox}>
+                  <Text style={styles.localVoiceTipTitle}>
+                    ¿Usas BookFusion Voice en Android?
+                  </Text>
+                  <Text style={styles.cardSubtitle}>
+                    En tu móvil abre Ajustes de Android → Sistema / Accesibilidad
+                    → Conversión de texto a voz → Motor preferido → elige
+                    BookFusion Voice (o Google), y después pulsa "Recargar voces".
+                  </Text>
+                </View>
+              </>
             )}
           </View>
 
@@ -484,12 +641,12 @@ export default function SettingsScreen() {
             onPress={() => void handleTestVoice()}
           >
             {testingVoice ? (
-              <ActivityIndicator size="small" color={COLORS.accent} />
+              <ActivityIndicator size="small" color={colors.accentText} />
             ) : (
               <Ionicons
                 name="volume-high-outline"
                 size={18}
-                color={COLORS.accent}
+                color={colors.accentText}
               />
             )}
             <Text style={styles.secondaryBtnText}>
@@ -540,7 +697,7 @@ export default function SettingsScreen() {
               onValueChange={(val) =>
                 void applyPatch({ uk_notes_enabled: val })
               }
-              trackColor={{ false: COLORS.border, true: COLORS.accent }}
+              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
         </View>
@@ -589,7 +746,7 @@ export default function SettingsScreen() {
               onValueChange={(val) =>
                 void applyPatch({ audio_first_mode: val })
               }
-              trackColor={{ false: COLORS.border, true: COLORS.accent }}
+              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
         </View>
@@ -607,7 +764,7 @@ export default function SettingsScreen() {
               onValueChange={(val) =>
                 void applyPatch({ avatar_enabled: val })
               }
-              trackColor={{ false: COLORS.border, true: COLORS.accent }}
+              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
 
@@ -692,7 +849,7 @@ export default function SettingsScreen() {
             value={extraDraft}
             onChangeText={setExtraDraft}
             placeholder="Ej: Enfócate en entrevistas técnicas, viajes o phrasal verbs de oficina..."
-            placeholderTextColor={COLORS.textMuted}
+            placeholderTextColor={colors.textMuted}
             multiline
             textAlignVertical="top"
             maxLength={600}
@@ -742,6 +899,42 @@ export default function SettingsScreen() {
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>
+            Modo de claves API (Velocidad vs Coste)
+          </Text>
+          <Text style={styles.cardSubtitle}>
+            Si Free devuelve 429, se silencia 10 minutos automáticamente para ir
+            directo a Paid sin esperas repetidas. Puedes elegir "Solo Paid" si
+            quieres respuesta directa sin intentar Free primero.
+          </Text>
+          <View style={styles.segmentRow}>
+            {KEY_MODE_OPTIONS.map((opt) => {
+              const active = apiKeyMode === opt.value;
+              return (
+                <Pressable
+                  key={opt.value}
+                  style={[styles.segmentBtn, active && styles.segmentBtnActive]}
+                  onPress={() => void applyPatch({ api_key_mode: opt.value })}
+                >
+                  <Text
+                    style={[
+                      styles.segmentText,
+                      active && styles.segmentTextActive,
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <ApiKeyManagerCard envStatus={envStatus} compact />
+
+        <DriveSyncCard db={db} onSynced={refresh} />
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>
             Copia de seguridad SQLite (JSON local)
           </Text>
           <Text style={styles.cardSubtitle}>
@@ -754,7 +947,7 @@ export default function SettingsScreen() {
             disabled={backupBusy}
             onPress={() => void handleExportShare()}
           >
-            <Ionicons name="share-outline" size={18} color={COLORS.accent} />
+            <Ionicons name="share-outline" size={18} color={colors.accentText} />
             <Text style={styles.secondaryBtnText}>
               Exportar y compartir (.json)
             </Text>
@@ -768,7 +961,7 @@ export default function SettingsScreen() {
             <Ionicons
               name="folder-open-outline"
               size={18}
-              color={COLORS.accent}
+              color={colors.accentText}
             />
             <Text style={styles.secondaryBtnText}>
               Guardar en carpeta de Android
@@ -783,10 +976,10 @@ export default function SettingsScreen() {
             <Ionicons
               name="cloud-download-outline"
               size={18}
-              color={COLORS.success}
+              color={colors.success}
             />
             <Text
-              style={[styles.secondaryBtnText, { color: COLORS.success }]}
+              style={[styles.secondaryBtnText, { color: colors.success }]}
             >
               Importar copia desde archivo (.json)
             </Text>
@@ -816,7 +1009,7 @@ export default function SettingsScreen() {
                 value={manualJsonDraft}
                 onChangeText={setManualJsonDraft}
                 placeholder="Pega aquí tu JSON de copia de seguridad..."
-                placeholderTextColor={COLORS.textMuted}
+                placeholderTextColor={colors.textMuted}
                 multiline
                 textAlignVertical="top"
               />
@@ -853,7 +1046,7 @@ export default function SettingsScreen() {
             style={styles.secondaryBtn}
             onPress={() => router.push('/placement')}
           >
-            <Ionicons name="school-outline" size={18} color={COLORS.accent} />
+            <Ionicons name="school-outline" size={18} color={colors.accentText} />
             <Text style={styles.secondaryBtnText}>Rehacer examen de nivel</Text>
           </Pressable>
           <Pressable
@@ -863,10 +1056,10 @@ export default function SettingsScreen() {
             <Ionicons
               name="construct-outline"
               size={18}
-              color={COLORS.accent}
+              color={colors.accentText}
             />
             <Text style={styles.secondaryBtnText}>
-              Estado de claves .env ({envStatus.free.maskedKey ?? 'pendiente'})
+              Diagnóstico SQLite y Claves ({envStatus.free.maskedKey ?? 'pendiente'})
             </Text>
           </Pressable>
         </View>
@@ -875,10 +1068,11 @@ export default function SettingsScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: colors.bg,
   },
   container: {
     padding: 20,
@@ -886,48 +1080,111 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
   },
   title: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 22,
     fontWeight: '800',
   },
   card: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 14,
     padding: 16,
     gap: 10,
   },
   cardTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 16,
     fontWeight: '700',
   },
   subLabel: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 13,
     fontWeight: '700',
     marginTop: 2,
   },
   cardSubtitle: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 18,
+  },
+  themeGrid: {
+    gap: 8,
+  },
+  themeCard: {
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    gap: 6,
+  },
+  themeCardActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  themeCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  themeSwatch: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
+    borderWidth: 1,
+    padding: 4,
+    justifyContent: 'space-between',
+    overflow: 'hidden',
+  },
+  themeSwatchSurface: {
+    width: '100%',
+    height: 11,
+    borderRadius: 4,
+  },
+  themeSwatchDot: {
+    width: 11,
+    height: 11,
+    borderRadius: 999,
+    alignSelf: 'flex-end',
+  },
+  themeTitleWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  themeTitle: {
+    color: colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    flex: 1,
+  },
+  themeBadge: {
+    color: colors.accentText,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  themeDesc: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    lineHeight: 16,
   },
   engineColumn: {
     gap: 8,
   },
   engineOptionCard: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 12,
     padding: 12,
     gap: 4,
   },
   engineOptionCardActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   engineOptionHeader: {
     flexDirection: 'row',
@@ -935,12 +1192,47 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   engineOptionTitle: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
     fontWeight: '700',
   },
   voicePickerBlock: {
     gap: 8,
+  },
+  voicePickerHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  reloadVoicesBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  reloadVoicesText: {
+    color: colors.accentText,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  localVoiceTipBox: {
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+    gap: 4,
+  },
+  localVoiceTipTitle: {
+    color: colors.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
   },
   voiceGrid: {
     flexDirection: 'row',
@@ -949,28 +1241,28 @@ const styles = StyleSheet.create({
   },
   voiceChip: {
     width: '48%',
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 10,
     padding: 10,
     gap: 2,
   },
   voiceChipActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   voiceChipName: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 13,
     fontWeight: '700',
   },
   voiceChipTone: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 11,
   },
   previewNote: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -980,8 +1272,8 @@ const styles = StyleSheet.create({
   },
   segmentBtn: {
     flex: 1,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 10,
     paddingVertical: 10,
@@ -989,17 +1281,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   segmentBtnActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   segmentText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '700',
     textAlign: 'center',
   },
   segmentTextActive: {
-    color: COLORS.accent,
+    color: colors.accentText,
   },
   switchRow: {
     flexDirection: 'row',
@@ -1012,28 +1304,28 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   switchLabel: {
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
     fontWeight: '700',
   },
   textArea: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 10,
-    color: COLORS.textPrimary,
+    color: colors.textPrimary,
     fontSize: 13,
     minHeight: 84,
     padding: 10,
   },
   primaryBtn: {
-    backgroundColor: COLORS.accent,
+    backgroundColor: colors.accent,
     borderRadius: 10,
     paddingVertical: 12,
     alignItems: 'center',
   },
   primaryBtnText: {
-    color: COLORS.bg,
+    color: colors.onAccent,
     fontWeight: '800',
     fontSize: 14,
   },
@@ -1042,14 +1334,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
     borderWidth: 1,
     borderRadius: 10,
     paddingVertical: 11,
   },
   secondaryBtnText: {
-    color: COLORS.accent,
+    color: colors.accentText,
     fontWeight: '700',
     fontSize: 13,
   },
@@ -1058,7 +1350,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   linkToggleText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '700',
     textDecorationLine: 'underline',
@@ -1072,19 +1364,19 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   demoPill: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 5,
   },
   demoPillActive: {
-    backgroundColor: COLORS.accentSoft,
-    borderColor: COLORS.accent,
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   demoPillText: {
-    color: COLORS.textSecondary,
+    color: colors.textSecondary,
     fontSize: 11,
     fontWeight: '700',
   },

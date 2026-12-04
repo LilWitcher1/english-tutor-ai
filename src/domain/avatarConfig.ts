@@ -20,8 +20,8 @@ export const AVATAR_STYLE_OPTIONS: readonly AvatarStyleOption[] = [
     id: 'alex',
     name: 'Alex',
     taglineEs: 'Coach moderno · Cercano y con humor ligero',
-    primaryColor: '#38BDF8',
-    secondaryColor: '#0284C7',
+    primaryColor: '#4F46E5',
+    secondaryColor: '#4338CA',
     skinTone: '#F6C8A5',
     hairColor: '#1E293B',
   },
@@ -38,8 +38,8 @@ export const AVATAR_STYLE_OPTIONS: readonly AvatarStyleOption[] = [
     id: 'nova',
     name: 'Nova',
     taglineEs: 'Compañero IA · Visor luminoso expresivo',
-    primaryColor: '#22C55E',
-    secondaryColor: '#38BDF8',
+    primaryColor: '#10B981',
+    secondaryColor: '#4F46E5',
     skinTone: '#1E293B',
     hairColor: '#0F172A',
     isBot: true,
@@ -122,7 +122,7 @@ export function getExpressionGeometry(
   let blushOpacity = 0;
   let sparkleVisible = false;
   let thoughtDotsVisible = false;
-  let ringColor = '#38BDF8';
+  let ringColor = '#4F46E5';
 
   switch (emotion) {
     case 'neutral':
@@ -131,7 +131,7 @@ export function getExpressionGeometry(
     case 'happy':
       mouthShape = 'bigSmile';
       blushOpacity = 0.25;
-      ringColor = '#22C55E';
+      ringColor = '#10B981';
       break;
     case 'playful':
       rightEye = 'wink';
@@ -157,7 +157,7 @@ export function getExpressionGeometry(
       rightBrowOffset = -1.5;
       mouthShape = 'bigSmile';
       blushOpacity = 0.3;
-      ringColor = '#38BDF8';
+      ringColor = '#4F46E5';
       break;
     case 'proud':
       leftEye = 'happyArc';
@@ -165,7 +165,7 @@ export function getExpressionGeometry(
       mouthShape = 'bigSmile';
       blushOpacity = 0.35;
       sparkleVisible = true;
-      ringColor = '#22C55E';
+      ringColor = '#10B981';
       break;
     case 'surprised':
       leftEye = 'wide';
@@ -181,7 +181,7 @@ export function getExpressionGeometry(
       browTilt = -6;
       mouthShape = 'flat';
       thoughtDotsVisible = true;
-      ringColor = '#38BDF8';
+      ringColor = '#4F46E5';
       break;
   }
 
@@ -213,7 +213,7 @@ export function getExpressionGeometry(
     } else {
       mouthShape = 'speakSmall';
     }
-    ringColor = '#22C55E';
+    ringColor = '#10B981';
   }
 
   if (isBlinking) {

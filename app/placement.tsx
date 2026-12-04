@@ -12,7 +12,6 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../src/components/AudioWaveform';
-import { getEnvStatus } from '../src/config/env';
 import { useDb } from '../src/db/DbProvider';
 import {
   applyPlacementResult,
@@ -39,7 +38,11 @@ import {
   speakTutorText,
   stopTutorSpeech,
 } from '../src/services/ttsService';
-import { COLORS } from '../src/theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../src/theme/colors';
 
 type ScreenStage = 'intro' | 'test' | 'evaluating' | 'result';
 
@@ -50,8 +53,9 @@ interface PlacementSpeakingSubmission {
 
 export default function PlacementScreen() {
   const router = useRouter();
-  const { db, profile, refresh } = useDb();
-  const envStatus = getEnvStatus();
+  const { db, profile, envStatus, refresh } = useDb();
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
 
   const [stage, setStage] = useState<ScreenStage>('intro');
   const [state, setState] = useState<PlacementState>(() =>
@@ -99,20 +103,23 @@ export default function PlacementScreen() {
 
   const speakPrompt = useCallback(
     (promptText: string) => {
+      const effectiveEngine = profile?.tts_engine ?? 'local_speech';
       const gemini =
-        (profile?.tts_engine ?? 'gemini_tts') === 'gemini_tts' &&
+        effectiveEngine === 'gemini_tts' &&
         envStatus.configured &&
         db
           ? createGeminiService({
               db,
               defaultModel: profile?.preferred_model ?? envStatus.activeModel,
+              keyMode: profile?.api_key_mode ?? 'free_first',
+              allowPaidTts: profile?.allow_paid_tts ?? false,
             })
           : null;
 
       void speakTutorText(promptText, {
         rate: profile?.speech_rate ?? 0.9,
         language: profile?.base_accent ?? 'en-US',
-        engine: profile?.tts_engine ?? 'gemini_tts',
+        engine: effectiveEngine,
         geminiVoice: profile?.gemini_tts_voice ?? DEFAULT_GEMINI_TTS_VOICE,
         localVoiceId: profile?.tts_voice_id,
         geminiService: gemini,
@@ -122,6 +129,8 @@ export default function PlacementScreen() {
       db,
       envStatus.activeModel,
       envStatus.configured,
+      profile?.allow_paid_tts,
+      profile?.api_key_mode,
       profile?.base_accent,
       profile?.gemini_tts_voice,
       profile?.preferred_model,
@@ -280,6 +289,8 @@ export default function PlacementScreen() {
         const gemini = createGeminiService({
           db,
           defaultModel: profile?.preferred_model ?? envStatus.activeModel,
+          keyMode: profile?.api_key_mode ?? 'free_first',
+          allowPaidTts: profile?.allow_paid_tts ?? false,
         });
         const aiEval = await gemini.evaluatePlacementSpeaking({
           provisionalLevel: state.provisionalLevel,
@@ -331,7 +342,7 @@ export default function PlacementScreen() {
               style={styles.primaryButton}
               onPress={handleStartAdaptive}
             >
-              <Ionicons name="sparkles-outline" size={20} color={COLORS.bg} />
+              <Ionicons name="sparkles-outline" size={20} color={colors.onAccent} />
               <Text style={styles.primaryButtonText}>
                 Iniciar examen adaptativo (10 pasos)
               </Text>
@@ -416,7 +427,7 @@ export default function PlacementScreen() {
                     <Ionicons
                       name="volume-high-outline"
                       size={16}
-                      color={COLORS.accent}
+                      color={colors.accentText}
                     />
                     <Text style={styles.listenSmallText}>Escuchar</Text>
                   </Pressable>
@@ -438,7 +449,7 @@ export default function PlacementScreen() {
                         style={styles.stopRecordBtn}
                         onPress={() => void handleStopRecording()}
                       >
-                        <Ionicons name="stop" size={16} color={COLORS.bg} />
+                        <Ionicons name="stop" size={16} color={colors.onAccent} />
                         <Text style={styles.stopRecordText}>
                           Detener y guardar audio
                         </Text>
@@ -457,7 +468,7 @@ export default function PlacementScreen() {
                       style={styles.recordVoiceBtn}
                       onPress={() => void handleStartRecording()}
                     >
-                      <Ionicons name="mic" size={20} color={COLORS.bg} />
+                      <Ionicons name="mic" size={20} color={colors.onAccent} />
                       <Text style={styles.recordVoiceText}>
                         {currentAudioClip
                           ? 'Volver a grabar respuesta por voz'
@@ -470,7 +481,7 @@ export default function PlacementScreen() {
                         <Ionicons
                           name="checkmark-circle"
                           size={16}
-                          color={COLORS.success}
+                          color={colors.success}
                         />
                         <Text style={styles.clipReadyText}>
                           Audio listo (
@@ -492,7 +503,7 @@ export default function PlacementScreen() {
                   value={speakingDraft}
                   onChangeText={setSpeakingDraft}
                   placeholder="Optional text backup in English..."
-                  placeholderTextColor={COLORS.textMuted}
+                  placeholderTextColor={colors.textMuted}
                   multiline
                   textAlignVertical="top"
                 />
@@ -518,7 +529,7 @@ export default function PlacementScreen() {
 
         {stage === 'evaluating' ? (
           <View style={styles.centerBox}>
-            <ActivityIndicator size="large" color={COLORS.accent} />
+            <ActivityIndicator size="large" color={colors.accent} />
             <Text style={styles.title}>Calibrando tu nivel MCER...</Text>
             <Text style={styles.subtitle}>
               Analizando tu pronunciación real y desbloqueando tu unidad inicial
@@ -572,296 +583,297 @@ export default function PlacementScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: COLORS.bg,
-  },
-  container: {
-    padding: 20,
-    flexGrow: 1,
-    justifyContent: 'center',
-  },
-  block: {
-    gap: 16,
-  },
-  centerBox: {
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 40,
-  },
-  kicker: {
-    color: COLORS.accent,
-    fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 1,
-  },
-  title: {
-    color: COLORS.textPrimary,
-    fontSize: 26,
-    fontWeight: '800',
-  },
-  subtitle: {
-    color: COLORS.textSecondary,
-    fontSize: 14,
-    lineHeight: 21,
-  },
-  progressTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  stepLabel: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  bandBadge: {
-    color: COLORS.accent,
-    backgroundColor: COLORS.accentSoft,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 999,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  track: {
-    height: 8,
-    backgroundColor: COLORS.card,
-    borderRadius: 999,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: '100%',
-    backgroundColor: COLORS.accent,
-  },
-  card: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 16,
-    padding: 18,
-    gap: 14,
-  },
-  skillTag: {
-    color: COLORS.accent,
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.8,
-  },
-  questionPrompt: {
-    color: COLORS.textPrimary,
-    fontSize: 17,
-    fontWeight: '700',
-    lineHeight: 24,
-  },
-  optionsList: {
-    gap: 10,
-  },
-  optionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
-  },
-  optionLetter: {
-    color: COLORS.accent,
-    fontWeight: '800',
-    fontSize: 14,
-    width: 20,
-  },
-  optionText: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    flex: 1,
-    lineHeight: 20,
-  },
-  speakingHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  listenSmall: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: COLORS.accentSoft,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-  },
-  listenSmallText: {
-    color: COLORS.accent,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  micSection: {
-    gap: 8,
-  },
-  recordVoiceBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: COLORS.accent,
-    borderRadius: 12,
-    paddingVertical: 13,
-    paddingHorizontal: 14,
-  },
-  recordVoiceText: {
-    color: COLORS.bg,
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  recordingBox: {
-    gap: 8,
-  },
-  recordingActions: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  stopRecordBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: COLORS.danger,
-    borderRadius: 10,
-    paddingVertical: 11,
-  },
-  stopRecordText: {
-    color: COLORS.bg,
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  cancelRecordBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 14,
-    justifyContent: 'center',
-  },
-  cancelRecordText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  clipReadyPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: COLORS.successSoft,
-    borderColor: COLORS.success,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  clipReadyText: {
-    color: COLORS.success,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  helperNote: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    lineHeight: 18,
-  },
-  textArea: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 12,
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    minHeight: 84,
-    padding: 12,
-  },
-  primaryButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: COLORS.accent,
-    borderRadius: 12,
-    paddingVertical: 15,
-    paddingHorizontal: 16,
-  },
-  primaryButtonText: {
-    color: COLORS.bg,
-    fontSize: 15,
-    fontWeight: '800',
-    textAlign: 'center',
-  },
-  secondaryButton: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  secondaryButtonText: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  resultBadge: {
-    alignSelf: 'center',
-    alignItems: 'center',
-    backgroundColor: COLORS.successSoft,
-    borderColor: COLORS.success,
-    borderWidth: 2,
-    borderRadius: 20,
-    paddingHorizontal: 28,
-    paddingVertical: 16,
-  },
-  resultLevel: {
-    color: COLORS.success,
-    fontSize: 38,
-    fontWeight: '900',
-  },
-  resultSub: {
-    color: COLORS.textPrimary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  resultHeading: {
-    color: COLORS.textPrimary,
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  statsRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 4,
-  },
-  statPill: {
-    flex: 1,
-    backgroundColor: COLORS.bg,
-    borderRadius: 12,
-    padding: 12,
-    alignItems: 'center',
-  },
-  statNum: {
-    color: COLORS.accent,
-    fontSize: 22,
-    fontWeight: '800',
-  },
-  statLabel: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    textAlign: 'center',
-  },
-  errorText: {
-    color: COLORS.danger,
-    fontSize: 13,
-    fontWeight: '600',
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    safeArea: {
+      flex: 1,
+      backgroundColor: colors.bg,
+    },
+    container: {
+      padding: 20,
+      flexGrow: 1,
+      justifyContent: 'center',
+    },
+    block: {
+      gap: 16,
+    },
+    centerBox: {
+      alignItems: 'center',
+      gap: 12,
+      paddingVertical: 40,
+    },
+    kicker: {
+      color: colors.accentText,
+      fontSize: 12,
+      fontWeight: '800',
+      letterSpacing: 1,
+    },
+    title: {
+      color: colors.textPrimary,
+      fontSize: 26,
+      fontWeight: '800',
+    },
+    subtitle: {
+      color: colors.textSecondary,
+      fontSize: 14,
+      lineHeight: 21,
+    },
+    progressTop: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+    },
+    stepLabel: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      fontWeight: '700',
+    },
+    bandBadge: {
+      color: colors.accentText,
+      backgroundColor: colors.accentSoft,
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+      borderRadius: 999,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    track: {
+      height: 8,
+      backgroundColor: colors.card,
+      borderRadius: 999,
+      overflow: 'hidden',
+    },
+    fill: {
+      height: '100%',
+      backgroundColor: colors.accent,
+    },
+    card: {
+      backgroundColor: colors.card,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 16,
+      padding: 18,
+      gap: 14,
+    },
+    skillTag: {
+      color: colors.accentText,
+      fontSize: 11,
+      fontWeight: '800',
+      letterSpacing: 0.8,
+    },
+    questionPrompt: {
+      color: colors.textPrimary,
+      fontSize: 17,
+      fontWeight: '700',
+      lineHeight: 24,
+    },
+    optionsList: {
+      gap: 10,
+    },
+    optionButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+      padding: 14,
+    },
+    optionLetter: {
+      color: colors.accentText,
+      fontWeight: '800',
+      fontSize: 14,
+      width: 20,
+    },
+    optionText: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      flex: 1,
+      lineHeight: 20,
+    },
+    speakingHeader: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+    },
+    listenSmall: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      backgroundColor: colors.accentSoft,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 999,
+    },
+    listenSmallText: {
+      color: colors.accentText,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    micSection: {
+      gap: 8,
+    },
+    recordVoiceBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      backgroundColor: colors.accent,
+      borderRadius: 12,
+      paddingVertical: 13,
+      paddingHorizontal: 14,
+    },
+    recordVoiceText: {
+      color: colors.onAccent,
+      fontSize: 14,
+      fontWeight: '800',
+    },
+    recordingBox: {
+      gap: 8,
+    },
+    recordingActions: {
+      flexDirection: 'row',
+      gap: 8,
+    },
+    stopRecordBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      backgroundColor: colors.danger,
+      borderRadius: 10,
+      paddingVertical: 11,
+    },
+    stopRecordText: {
+      color: colors.onAccent,
+      fontSize: 13,
+      fontWeight: '800',
+    },
+    cancelRecordBtn: {
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 10,
+      paddingHorizontal: 14,
+      justifyContent: 'center',
+    },
+    cancelRecordText: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    clipReadyPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      backgroundColor: colors.successSoft,
+      borderColor: colors.success,
+      borderWidth: 1,
+      borderRadius: 10,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+    },
+    clipReadyText: {
+      color: colors.success,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    helperNote: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 18,
+    },
+    textArea: {
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+      color: colors.textPrimary,
+      fontSize: 14,
+      minHeight: 84,
+      padding: 12,
+    },
+    primaryButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      backgroundColor: colors.accent,
+      borderRadius: 12,
+      paddingVertical: 15,
+      paddingHorizontal: 16,
+    },
+    primaryButtonText: {
+      color: colors.onAccent,
+      fontSize: 15,
+      fontWeight: '800',
+      textAlign: 'center',
+    },
+    secondaryButton: {
+      backgroundColor: colors.card,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+      paddingVertical: 14,
+      alignItems: 'center',
+    },
+    secondaryButtonText: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      fontWeight: '700',
+    },
+    resultBadge: {
+      alignSelf: 'center',
+      alignItems: 'center',
+      backgroundColor: colors.successSoft,
+      borderColor: colors.success,
+      borderWidth: 2,
+      borderRadius: 20,
+      paddingHorizontal: 28,
+      paddingVertical: 16,
+    },
+    resultLevel: {
+      color: colors.success,
+      fontSize: 38,
+      fontWeight: '900',
+    },
+    resultSub: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    resultHeading: {
+      color: colors.textPrimary,
+      fontSize: 18,
+      fontWeight: '800',
+    },
+    statsRow: {
+      flexDirection: 'row',
+      gap: 10,
+      marginTop: 4,
+    },
+    statPill: {
+      flex: 1,
+      backgroundColor: colors.bg,
+      borderRadius: 12,
+      padding: 12,
+      alignItems: 'center',
+    },
+    statNum: {
+      color: colors.accentText,
+      fontSize: 22,
+      fontWeight: '800',
+    },
+    statLabel: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      textAlign: 'center',
+    },
+    errorText: {
+      color: colors.danger,
+      fontSize: 13,
+      fontWeight: '600',
+    },
+  });

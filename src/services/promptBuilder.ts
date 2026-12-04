@@ -10,6 +10,8 @@ import type { SqlDatabase } from '../db/types';
 import {
   PIMSLEUR_DRILL_MAX_TURNS,
   PIMSLEUR_DRILL_MIN_TURNS,
+  REVIEW_MAX_TURNS,
+  REVIEW_MIN_TURNS,
   ROLEPLAY_MAX_TURNS,
   ROLEPLAY_MIN_TURNS,
 } from '../domain/acquisitionHelpers';
@@ -77,6 +79,13 @@ export interface TutorContextPacket {
     min_turns: number;
     max_turns: number;
   };
+  review_state?: {
+    active: boolean;
+    current_turn: number;
+    min_turns: number;
+    max_turns: number;
+    student_profile_level: CEFRLevel;
+  };
   drill_state?: {
     current_turn: number;
     min_turns: number;
@@ -139,6 +148,7 @@ export async function buildContextPacketFromDb(
     turnNumberInWindow?: number;
     activeSessionChunks?: readonly string[];
     roleplayTurnNumber?: number;
+    reviewTurnNumber?: number;
     drillTurnNumber?: number;
     overrideUnit?: CurriculumUnit | null;
   }
@@ -157,19 +167,29 @@ export async function buildContextPacketFromDb(
     throw new Error('No hay ninguna unidad en curso en curriculum_units.');
   }
 
+  const practiceMode: PracticeMode = options?.practiceMode ?? 'normal_unit';
+  const effectiveLevel: CEFRLevel =
+    practiceMode === 'unit_review' ? currentUnit.cefr_level : profile.cefr_level;
+  const filteredMastered =
+    practiceMode === 'unit_review'
+      ? lastMastered.filter((u) => u.id !== currentUnit.id)
+      : lastMastered;
+
   return buildContextPacket({
-    level: profile.cefr_level,
+    level: effectiveLevel,
+    studentProfileLevel: profile.cefr_level,
     unit: currentUnit,
-    lastMasteredUnits: lastMastered,
+    lastMasteredUnits: filteredMastered,
     pendingMistakes,
     lastSessionSummaryText:
       latestSummary?.summary_text ??
       'Primera sesión con esta unidad. Inicia de forma cercana y práctica.',
-    practiceMode: options?.practiceMode ?? 'normal_unit',
+    practiceMode,
     focusMistake: options?.focusMistake ?? null,
     turnNumberInWindow: options?.turnNumberInWindow ?? 1,
     activeSessionChunks: options?.activeSessionChunks,
     roleplayTurnNumber: options?.roleplayTurnNumber,
+    reviewTurnNumber: options?.reviewTurnNumber,
     drillTurnNumber: options?.drillTurnNumber,
     preferences: {
       base_accent: profile.base_accent,
@@ -182,6 +202,7 @@ export async function buildContextPacketFromDb(
 
 export function buildContextPacket(params: {
   level: CEFRLevel;
+  studentProfileLevel?: CEFRLevel;
   unit: CurriculumUnit;
   lastMasteredUnits: CurriculumUnit[];
   pendingMistakes: MistakeRecord[];
@@ -191,6 +212,7 @@ export function buildContextPacket(params: {
   turnNumberInWindow?: number;
   activeSessionChunks?: readonly string[];
   roleplayTurnNumber?: number;
+  reviewTurnNumber?: number;
   drillTurnNumber?: number;
   preferences?: Partial<TutorPreferencesContext>;
 }): TutorContextPacket {
@@ -210,6 +232,11 @@ export function buildContextPacket(params: {
       params.preferences?.extra_tutor_instructions?.trim() ?? '',
   };
 
+  const masteredList =
+    practiceMode === 'unit_review'
+      ? params.lastMasteredUnits.filter((u) => u.id !== params.unit.id)
+      : params.lastMasteredUnits;
+
   const packet: TutorContextPacket = {
     nivel_actual: params.level,
     politica_idioma: getLanguagePolicyForLevel(params.level),
@@ -225,7 +252,7 @@ export function buildContextPacket(params: {
       challenge_mode: challengeMode,
       mini_challenge_prompt: params.unit.mini_challenge_prompt,
     },
-    ultimas_10_unidades_dominadas_NO_REPETIR: params.lastMasteredUnits
+    ultimas_10_unidades_dominadas_NO_REPETIR: masteredList
       .slice(-10)
       .map((u) => `${u.id} ${u.title}`),
     errores_objetivo_silenciosos_mistake_bank: params.pendingMistakes
@@ -259,6 +286,19 @@ export function buildContextPacket(params: {
       ),
       min_turns: ROLEPLAY_MIN_TURNS,
       max_turns: ROLEPLAY_MAX_TURNS,
+    };
+  }
+
+  if (practiceMode === 'unit_review') {
+    packet.review_state = {
+      active: true,
+      current_turn: Math.max(
+        1,
+        Math.min(REVIEW_MAX_TURNS, params.reviewTurnNumber ?? 1)
+      ),
+      min_turns: REVIEW_MIN_TURNS,
+      max_turns: REVIEW_MAX_TURNS,
+      student_profile_level: params.studentProfileLevel ?? params.level,
     };
   }
 
@@ -308,23 +348,34 @@ export function buildTutorSystemInstruction(packet: TutorContextPacket): string 
     '',
     'REGLAS PEDAGÓGICAS OBLIGATORIAS:',
     `1. ACENTO BASE: ${accentRule} ${ukNotesRule}`,
-    '2. CONVERSACIÓN PRIMERO, CORRECCIÓN APARTE: En "tutor_reply_en" mantén siempre una charla fluida, cercana y natural (2-4 frases según nivel) SIN cortar al alumno ni dar sermones gramaticales en el diálogo. Coloca únicamente las 1 o 2 correcciones más importantes en "corrections".',
+    '2. CONVERSACIÓN PRIMERO, CORRECCIÓN APARTE: En "tutor_reply_en" mantén siempre una charla fluida, cercana y natural (2-4 frases según nivel) SIN cortar al alumno ni dar sermones gramaticales en el diálogo. Coloca únicamente las 1 o 2 correcciones más importantes en "corrections". En "tutor_reply_es_hint" escribe SIEMPRE la traducción completa y fiel al español de TODAS las frases de "tutor_reply_en" (nunca la recortes ni la resumas).',
     `3. CALIBRACIÓN DE CORRECCIÓN: ${strictnessRule}`,
     '4. CONNECTED SPEECH REAL: De forma ocasional y natural cuando encaje con una frase de este turno, rellena "connected_speech_tip" mostrando enlaces o reducciones reales (ej. "going to" -> "gonna", "what did you" -> "whadja"); si no aporta valor en este turno, devuelve null.',
     '5. FONÉTICA REAL CON AUDIO NATIVO: Si el turno incluye audio, transcribe exactamente lo que dijo el alumno en "transcription_user". Detecta fallos concretos típicos de hispanohablantes (vocales largas/cortas ship vs sheep, /h/ aspirada, s inicial líquida como en school sin /e/, terminaciones -ed, acento léxico o ritmo) y descríbelos de forma práctica en "pronunciation_tip" (o null si sonó claro).',
     '6. INYECCIÓN SILENCIOSA DEL BANCO DE ERRORES: Los elementos en "errores_objetivo_silenciosos_mistake_bank" (hasta 3 errores prioritarios) son objetivos ocultos. Guía la conversación hacia situaciones naturales donde el alumno tenga que usar esas estructuras correctamente SIN avisarle explícitamente. Si produce bien alguno en su respuesta, añade su id en "resolved_mistake_ids".',
-    '7. PROHIBIDO REPETIR LECCIONES: Trabaja solo "unidad_en_curso" (o "focus_mistake" en mistake_drill). Prohibido re-explicar temas en "ultimas_10_unidades_dominadas_NO_REPETIR".',
-    '8. PROGRESO, MINI-RETO Y CIERRE TURNO 8: Suma "unit_progress_delta" (0..25; 0 en mistake_drill/shadowing). Marca "unit_mastered": true ÚNICAMENTE si "challenge_mode" es true Y "mini_challenge_score" >= 80. Si "is_turn_8_wrapup" es true, rellena "turn_8_mini_summary" con un mini resumen compacto de cierre de esta ronda de 8 turnos; si es false, devuelve null.',
+    '7. PROHIBIDO REPETIR LECCIONES: En modo normal trabaja solo "unidad_en_curso" (o "focus_mistake" en mistake_drill). Prohibido re-explicar temas en "ultimas_10_unidades_dominadas_NO_REPETIR". (Excepción: si "modo_practica" es "unit_review", SÍ estás repasando a fondo "unidad_en_curso".)',
+    '8. PROGRESO, MINI-RETO Y CIERRE TURNO 8: Suma "unit_progress_delta" (0..25; SIEMPRE 0 en unit_review/mistake_drill/shadowing). Marca "unit_mastered": true ÚNICAMENTE si "challenge_mode" es true Y "mini_challenge_score" >= 80. Si "is_turn_8_wrapup" es true, rellena "turn_8_mini_summary" con un mini resumen compacto de cierre de esta ronda de 8 turnos; si es false, devuelve null (salvo el resumen final del turno de cierre de unit_review).',
     `9. POLÍTICA DE IDIOMA: ${packet.politica_idioma}`,
     '10. ENFOQUE LÉXICO (CHUNKING): Al abrir sesión o unidad sin active_session_chunks, propón exactamente 3 "session_chunks" reales y conversacionales usados por nativos (ej. "I\'m about to...", "It turns out that...", "Would you mind..."), NUNCA palabras sueltas. En cada turno del alumno, detecta qué chunks de "active_session_chunks" usó bien y devuélvelos exactos en "chunks_used_correctly".',
     `11. TBLT — ROLEPLAY CON MISIÓN EN MINI-RETO FINAL: Cuando "challenge_mode" sea true, convierte el mini-reto en un Roleplay realista de ${ROLEPLAY_MIN_TURNS} a ${ROLEPLAY_MAX_TURNS} turnos adoptando un personaje cotidiano acorde al nivel (camarero, recepcionista, compañero, soporte técnico, amigo). Rellena "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), mantente en personaje en "tutor_reply_en", guía al alumno hacia la misión antes del turno ${ROLEPLAY_MAX_TURNS} y marca unit_mastered=true SOLO al resolverla con mini_challenge_score >= 80.`,
     `12. RECUERDO ACTIVO ORAL ESTILO PIMSLEUR (MISTAKE_DRILL): Si "modo_practica" es "mistake_drill" con "focus_mistake", dirige una ronda ágil de ${PIMSLEUR_DRILL_MIN_TURNS} a ${PIMSLEUR_DRILL_MAX_TURNS} turnos orales cortos. Plantea situaciones rápidas cotidianas que obliguen al alumno a producir en voz alta la estructura de "focus_mistake.corrected" desde su memoria. PROHIBIDO escribir ni revelar la respuesta correcta en "tutor_reply_en" o "tutor_reply_es_hint" antes de que el alumno la intente. Marca "drill_turn_passed": true y añade focus_mistake.id en "resolved_mistake_ids" cada vez que la produzca bien de memoria.`,
     '13. TONO HUMANO, HUMOR NATURAL Y "tutor_emotion": Mantén un tono cercano, cálido y expresivo; cuando encaje con naturalidad, añade bromas ligeras, guiños simpáticos o humor cotidiano en inglés americano (siempre fácil de entender para "nivel_actual"). Elige SIEMPRE un "tutor_emotion" coherente con tu respuesta: "neutral", "happy", "playful", "laughing", "encouraging", "proud", "surprised" o "thinking".',
+    '14. VOCABULARIO INTERACTIVO Y ERRORES POR PALABRA: En "vocab_highlights", devuelve hasta 5 palabras o expresiones clave del tema/unidad ("vocabulary_target" o chunks) que aparezcan LITERALMENTE dentro de tu "tutor_reply_en", con su traducción breve al español. Si el alumno tuvo errores, rellena "word_corrections" con los fragmentos/palabras EXACTOS dentro de "transcription_user" ("wrong") y cómo deberían decirse ("right") + explicación breve.',
   ];
 
-  if (packet.preferencias_tutor.extra_tutor_instructions) {
+  if (packet.modo_practica === 'unit_review') {
+    const rTurn = packet.review_state?.current_turn ?? 1;
+    const rMin = packet.review_state?.min_turns ?? REVIEW_MIN_TURNS;
+    const rMax = packet.review_state?.max_turns ?? REVIEW_MAX_TURNS;
     lines.push(
-      `14. INSTRUCCIONES EXTRA DEL USUARIO: ${packet.preferencias_tutor.extra_tutor_instructions}`
+      `15. MODO REPASO GUIADO MULTI-TURNO (UNIT_REVIEW · Turno ${rTurn}/${rMax}): Estás repasando una unidad ya completada ("unidad_en_curso"). Calibra TODO tu vocabulario, velocidad, ritmo y sencillez estrictamente a "nivel_actual" (${packet.nivel_actual}) y a "politica_idioma" (NO subas la dificultad al nivel general del perfil ${packet.review_state?.student_profile_level ?? packet.nivel_actual}). Recorre paso a paso "grammar_focus", "vocabulary_target", "phonetics_focus" y "speaking_scenario" haciendo preguntas variadas, prácticas y progresivas (una por turno). PROHIBIDO dar por terminado el repaso tras 1–4 respuestas: mientras current_turn < ${rMin}, CADA respuesta tuya DEBE terminar con una nueva pregunta o mini situación oral para seguir repasando la lección. Solo al llegar al turno ${rMax} incluye una síntesis cálida de cierre en "turn_8_mini_summary" y pregunta si quiere otra ronda rápida o volver a su unidad actual.`
+    );
+  }
+
+  if (packet.preferencias_tutor.extra_tutor_instructions) {
+    const ruleNum = packet.modo_practica === 'unit_review' ? 16 : 15;
+    lines.push(
+      `${ruleNum}. INSTRUCCIONES EXTRA DEL USUARIO: ${packet.preferencias_tutor.extra_tutor_instructions}`
     );
   }
 

@@ -51,8 +51,12 @@ async function main() {
     activeModel: status.activeModel,
   });
 
-  const { freeKey } = getGeminiKeys();
-  const verifiedModels = await verifyLiveModels(freeKey);
+  const { freeKey, paidKey } = getGeminiKeys();
+  const primaryKey = freeKey ?? paidKey;
+  if (!primaryKey) {
+    throw new Error('No Gemini API key configured.');
+  }
+  const verifiedModels = await verifyLiveModels(primaryKey);
   console.log('VERIFIED_MODELS_OK', verifiedModels);
 
   const service = createGeminiService({ requestTimeoutMs: 15_000 });

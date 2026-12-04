@@ -22,7 +22,11 @@ import type {
   AvatarStyle,
   TutorEmotion,
 } from '../domain/types';
-import { COLORS } from '../theme/colors';
+import {
+  useAppTheme,
+  useThemedStyles,
+  type ThemeColors,
+} from '../theme/colors';
 
 interface TutorAvatarProps {
   style: AvatarStyle;
@@ -230,6 +234,8 @@ export function TutorAvatar({
   size = 'compact',
   showMeta = true,
 }: TutorAvatarProps) {
+  const { colors } = useAppTheme();
+  const styles = useThemedStyles(createStyles);
   const [isBlinking, setIsBlinking] = useState(false);
   const [mouthPhase, setMouthPhase] = useState(0);
 
@@ -318,15 +324,41 @@ export function TutorAvatar({
     }).start();
   }, [audioLevel, pulseAnim, state]);
 
+  const isCompact = size === 'compact';
   const meta = getAvatarStyleMeta(avatarStyle);
   const geometry = getExpressionGeometry(state, emotion, isBlinking, mouthPhase);
-  const svgSize = size === 'preview' ? 96 : 62;
+  const svgSize = isCompact ? 36 : 96;
+
+  const isPositiveEmotion =
+    emotion === 'happy' || emotion === 'proud' || state === 'speaking';
+  const pillBg =
+    state === 'listening'
+      ? colors.dangerSoft
+      : state === 'thinking' ||
+          emotion === 'playful' ||
+          emotion === 'laughing' ||
+          emotion === 'surprised'
+        ? colors.warningSoft
+        : isPositiveEmotion
+          ? colors.successSoft
+          : colors.accentSoft;
+  const pillColor =
+    state === 'listening'
+      ? colors.danger
+      : state === 'thinking' ||
+          emotion === 'playful' ||
+          emotion === 'laughing' ||
+          emotion === 'surprised'
+        ? colors.warning
+        : isPositiveEmotion
+          ? colors.success
+          : colors.accentText;
 
   return (
     <View
       style={[
         styles.wrapper,
-        size === 'preview' ? styles.wrapperPreview : styles.wrapperCompact,
+        isCompact ? styles.wrapperCompact : styles.wrapperPreview,
       ]}
     >
       <Animated.View
@@ -345,7 +377,7 @@ export function TutorAvatar({
             cx={60}
             cy={60}
             r={55}
-            fill={COLORS.bg}
+            fill={colors.bg}
             stroke={geometry.ringColor}
             strokeWidth={state === 'idle' ? 2.5 : 4}
           />
@@ -527,110 +559,123 @@ export function TutorAvatar({
           {geometry.sparkleVisible ? (
             <Polygon
               points="99,18 101,24 107,26 101,28 99,34 97,28 91,26 97,24"
-              fill={COLORS.warning}
+              fill={colors.warning}
             />
           ) : null}
 
           {/* Thinking dots */}
           {geometry.thoughtDotsVisible ? (
             <G>
-              <Circle cx={94} cy={29} r={2.5} fill={COLORS.accent} />
-              <Circle cx={101} cy={23} r={3.2} fill={COLORS.accent} />
-              <Circle cx={108} cy={17} r={4} fill={COLORS.accent} />
+              <Circle cx={94} cy={29} r={2.5} fill={colors.accent} />
+              <Circle cx={101} cy={23} r={3.2} fill={colors.accent} />
+              <Circle cx={108} cy={17} r={4} fill={colors.accent} />
             </G>
           ) : null}
         </Svg>
       </Animated.View>
 
       {showMeta ? (
-        <View
-          style={[
-            styles.metaCol,
-            size === 'preview' && styles.metaColCentered,
-          ]}
-        >
-          <View style={styles.nameRow}>
+        isCompact ? (
+          <View style={styles.compactMetaRow}>
             <Text style={styles.nameText}>{meta.name}</Text>
-            <View
-              style={[
-                styles.emotionPill,
-                { borderColor: geometry.ringColor },
-              ]}
-            >
-              <Text
-                style={[styles.emotionText, { color: geometry.ringColor }]}
-              >
+            <View style={[styles.emotionPill, { backgroundColor: pillBg }]}>
+              <Text style={[styles.emotionText, { color: pillColor }]}>
                 {EMOTION_LABELS_ES[emotion]}
               </Text>
             </View>
+            <Text style={styles.compactStateText} numberOfLines={1}>
+              {AVATAR_STATE_LABELS_ES[state]}
+            </Text>
           </View>
-          <Text style={styles.stateText}>
-            {AVATAR_STATE_LABELS_ES[state]}
-          </Text>
-        </View>
+        ) : (
+          <View style={[styles.metaCol, styles.metaColCentered]}>
+            <View style={styles.nameRow}>
+              <Text style={styles.nameText}>{meta.name}</Text>
+              <View style={[styles.emotionPill, { backgroundColor: pillBg }]}>
+                <Text style={[styles.emotionText, { color: pillColor }]}>
+                  {EMOTION_LABELS_ES[emotion]}
+                </Text>
+              </View>
+            </View>
+            <Text style={styles.stateText}>
+              {AVATAR_STATE_LABELS_ES[state]}
+            </Text>
+          </View>
+        )
       ) : null}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
-  wrapper: {
-    backgroundColor: COLORS.card,
-  },
-  wrapperCompact: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderBottomColor: COLORS.border,
-    borderBottomWidth: 1,
-  },
-  wrapperPreview: {
-    alignItems: 'center',
-    gap: 8,
-    paddingVertical: 10,
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.border,
-    borderWidth: 1,
-    borderRadius: 12,
-  },
-  avatarBox: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  metaCol: {
-    flex: 1,
-    gap: 2,
-  },
-  metaColCentered: {
-    flex: 0,
-    alignItems: 'center',
-  },
-  nameRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  nameText: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  emotionPill: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    backgroundColor: COLORS.bg,
-  },
-  emotionText: {
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  stateText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    wrapper: {
+      backgroundColor: colors.surface1,
+    },
+    wrapperCompact: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      paddingHorizontal: 14,
+      paddingVertical: 5,
+      borderBottomColor: colors.border,
+      borderBottomWidth: 1,
+    },
+    wrapperPreview: {
+      alignItems: 'center',
+      gap: 8,
+      paddingVertical: 10,
+      backgroundColor: colors.bg,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+    },
+    avatarBox: {
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    compactMetaRow: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    compactStateText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '600',
+      flex: 1,
+    },
+    metaCol: {
+      flex: 1,
+      gap: 2,
+    },
+    metaColCentered: {
+      flex: 0,
+      alignItems: 'center',
+    },
+    nameRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    nameText: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '800',
+    },
+    emotionPill: {
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    emotionText: {
+      fontSize: 10,
+      fontWeight: '800',
+    },
+    stateText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '600',
+    },
+  });
