@@ -54,7 +54,7 @@ Si solo quieres **instalar y probar la aplicación**, entra en la última versi�
 - Practica situaciones reales y divertidas con **personajes que tienen voz, personalidad e icono propio** (cafetería de Nueva York, aduana en Londres, fiesta en Los Ángeles con *Zoe*, entrevista técnica, mercadillo, hotel, restaurante, etc.).
 - Cada escena tiene **misión concreta** (*user goal*), progreso guardado en SQLite para **continuar donde lo dejaste** y botón **Repasar** para reiniciar cuando quieras.
 
-### 4. 14 Mini-historias con giro final (*plot twist*)
+### 4. 14 Mini-historias 
 - Historias cortas divididas en pasos interactivos con narrador y personajes:
   - Escucha el diálogo paso a paso con control de velocidad y traducción opcional.
   - Supera **quizzes de comprensión, escucha y expresiones clave** integrados.
