@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../../src/components/AudioWaveform';
+import { CorrectedSentencePracticeCard } from '../../src/components/CorrectedSentencePracticeCard';
 import { ExplainAnswerPanel } from '../../src/components/ExplainAnswerPanel';
 import { FeedbackCard } from '../../src/components/FeedbackCard';
 import {
@@ -22,16 +23,12 @@ import {
   InteractiveUserText,
 } from '../../src/components/InteractiveBubbleText';
 import { RoleplayCharacterIcon } from '../../src/components/RoleplayCharacterIcon';
-import { TurnSubtitlesBar } from '../../src/components/TurnSubtitlesBar';
 import {
   deleteCustomRoleplay,
   listCustomRoleplays,
   saveCustomRoleplay,
 } from '../../src/db/repositories/customRoleplayRepo';
-import {
-  addXpAndUpdateStreak,
-  updateProfileSettings,
-} from '../../src/db/repositories/profileRepo';
+import { addXpAndUpdateStreak } from '../../src/db/repositories/profileRepo';
 import {
   deleteRoleplaySession,
   listSavedRoleplaySessions,
@@ -40,6 +37,11 @@ import {
   type SavedRoleplaySession,
 } from '../../src/db/repositories/roleplaySessionRepo';
 import { useDb } from '../../src/db/DbProvider';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../../src/domain/audioTurnHelpers';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
@@ -94,6 +96,8 @@ interface RoleplayMessage {
   revealedTranslation: boolean;
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   corrections: TutorCorrection[];
   pronunciationTip?: string | null;
   isCoachingPause?: boolean;
@@ -139,6 +143,7 @@ export default function RoleplaysScreen() {
     null
   );
   const [captureMode, setCaptureMode] = useState<'hold' | 'tap'>('hold');
+  const [oneShotTapRec, setOneShotTapRec] = useState(false);
   const holdPressedRef = useRef(false);
   const handledLaunchRef = useRef('');
   const [messages, setMessages] = useState<RoleplayMessage[]>([]);
@@ -553,33 +558,61 @@ export default function RoleplaysScreen() {
         tutorAvatarStyle: profile.avatar_style,
       });
 
-      const finalUserText =
-        res.data.transcription_user.trim() || trimmed || '(Respuesta de voz)';
+      const isUnintelligible = isUnintelligibleAudioResponse({
+        sentAudio: Boolean(audioClip),
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      });
 
-      const isPause = Boolean(res.data.is_coaching_pause);
+      const finalUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.data.transcription_user.trim() || trimmed || '(Respuesta de voz)';
+
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible,
+        userText: finalUserText,
+        correctedFullSentenceEn: res.data.corrected_full_sentence_en,
+        hasErrors: res.data.has_errors,
+        corrections: res.data.corrections,
+        wordCorrections: res.data.word_corrections,
+        pronunciationTip: res.data.pronunciation_tip,
+      });
+
+      const isPause = Boolean(res.data.is_coaching_pause) || isUnintelligible;
       const botMsg: RoleplayMessage = {
         id: makeUid('rp-bot'),
         role: 'bot',
         textEn: res.data.bot_reply_en,
         textEsHint: res.data.bot_reply_es_hint,
-        mood: res.data.character_mood,
+        mood: isUnintelligible ? 'encouraging' : res.data.character_mood,
         revealedText: !audioFirst || isPause,
-        revealedTranslation: isPause,
+        revealedTranslation: isPause && !isUnintelligible,
         vocabHighlights: res.data.vocab_highlights,
-        corrections: res.data.corrections,
-        pronunciationTip: res.data.pronunciation_tip ?? null,
-        isCoachingPause: isPause,
+        corrections: isUnintelligible ? [] : res.data.corrections,
+        pronunciationTip: isUnintelligible ? null : res.data.pronunciation_tip ?? null,
+        isCoachingPause: Boolean(res.data.is_coaching_pause),
       };
 
       const userTurnMsg: RoleplayMessage = {
         ...optimisticMsg,
         textEn: finalUserText,
-        wordCorrections: res.data.word_corrections,
-        corrections: res.data.corrections,
+        wordCorrections: isUnintelligible ? [] : res.data.word_corrections,
+        corrections: isUnintelligible ? [] : res.data.corrections,
+        correctedFullSentenceEn,
+        isUnintelligibleAudio: isUnintelligible,
       };
       const priorMsgsSnapshot = messages;
       const nextMessages: RoleplayMessage[] = [...priorMsgsSnapshot, userTurnMsg, botMsg];
       setMessages(nextMessages);
+
+      if (isUnintelligible) {
+        setErrorBanner(
+          'No se detectó voz en el audio. Pulsa el micrófono y habla cerca.'
+        );
+        speakForScenario(scenario, res.data.bot_reply_en, botMsg.id);
+        return;
+      }
 
       const nextTurnNumber = isPause
         ? turnNumber
@@ -697,10 +730,14 @@ export default function RoleplaysScreen() {
     }
   };
 
-  const handleStartRec = async (fromHold = false) => {
+  const handleStartRec = async (
+    fromHold = false,
+    options?: { oneShotTap?: boolean }
+  ) => {
     if (busyAction !== null || isRecording) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
+    setOneShotTapRec(Boolean(options?.oneShotTap));
     await stopTutorSpeech();
     try {
       await recorderRef.current.startRecording({
@@ -713,12 +750,14 @@ export default function RoleplaysScreen() {
       if (fromHold && !holdPressedRef.current) {
         await recorderRef.current.cancelRecording();
         setIsRecording(false);
+        setOneShotTapRec(false);
         return;
       }
       setIsRecording(true);
     } catch (err) {
       holdPressedRef.current = false;
       setIsRecording(false);
+      setOneShotTapRec(false);
       setErrorBanner(
         err instanceof Error ? err.message : 'No se pudo usar el micrófono.'
       );
@@ -727,6 +766,7 @@ export default function RoleplaysScreen() {
 
   const handleStopRec = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
       return;
@@ -745,15 +785,9 @@ export default function RoleplaysScreen() {
 
   const handleCancelRec = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     await recorderRef.current.cancelRecording();
     setIsRecording(false);
-  };
-
-  const toggleSubtitles = async () => {
-    if (!db) return;
-    const current = profile?.subtitles_enabled ?? true;
-    await updateProfileSettings(db, { subtitles_enabled: !current });
-    await refresh();
   };
 
   const handlePlayUserClip = async (msg: RoleplayMessage) => {
@@ -1344,24 +1378,6 @@ export default function RoleplaysScreen() {
               })}
             </View>
             <Pressable
-              style={[
-                styles.speedChip,
-                (profile?.subtitles_enabled ?? true) && styles.speedChipActive,
-              ]}
-              onPress={() => void toggleSubtitles()}
-              accessibilityLabel="Activar o desactivar subtítulos"
-            >
-              <Text
-                style={[
-                  styles.speedText,
-                  (profile?.subtitles_enabled ?? true) &&
-                    styles.speedTextActive,
-                ]}
-              >
-                Subt. {(profile?.subtitles_enabled ?? true) ? 'ON' : 'OFF'}
-              </Text>
-            </Pressable>
-            <Pressable
               style={styles.backBtn}
               disabled={busyAction !== null}
               onPress={() => void handleRepasarScenario(activeScenario)}
@@ -1584,53 +1600,78 @@ export default function RoleplaysScreen() {
                           </Pressable>
                         ) : null}
 
-                        <Pressable
-                          style={styles.bubbleBtn}
-                          onPress={() =>
-                            speakForScenario(activeScenario, msg.textEn, ttsKey)
-                          }
-                        >
-                          <Ionicons
-                            name="volume-medium-outline"
-                            size={14}
-                            color={colors.accentText}
-                          />
-                          <Text style={styles.bubbleBtnText}>
-                            {playingId === ttsKey
-                              ? 'Detener'
-                              : 'Escuchar ejemplo'}
-                          </Text>
-                        </Pressable>
+                        {!msg.isUnintelligibleAudio ? (
+                          <>
+                            <Pressable
+                              style={styles.bubbleBtn}
+                              onPress={() =>
+                                speakForScenario(activeScenario, msg.textEn, ttsKey)
+                              }
+                            >
+                              <Ionicons
+                                name="volume-medium-outline"
+                                size={14}
+                                color={colors.accentText}
+                              />
+                              <Text style={styles.bubbleBtnText}>
+                                {playingId === ttsKey
+                                  ? 'Detener'
+                                  : 'Escuchar ejemplo'}
+                              </Text>
+                            </Pressable>
 
-                        <Pressable
-                          style={styles.bubbleBtn}
-                          disabled={busyAction === `explain:${msg.id}`}
-                          onPress={() => void handleExplainAnswer(idx)}
-                        >
-                          {busyAction === `explain:${msg.id}` ? (
-                            <ActivityIndicator
-                              size="small"
-                              color={colors.accentText}
-                            />
-                          ) : (
-                            <Ionicons
-                              name="help-circle-outline"
-                              size={14}
-                              color={colors.accentText}
-                            />
-                          )}
-                          <Text style={styles.bubbleBtnText}>
-                            {msg.explanation
-                              ? msg.revealedTranslation
-                                ? 'Ocultar explicación'
-                                : 'Ver explicación'
-                              : 'Explicar mi respuesta'}
-                          </Text>
-                        </Pressable>
+                            <Pressable
+                              style={styles.bubbleBtn}
+                              disabled={busyAction === `explain:${msg.id}`}
+                              onPress={() => void handleExplainAnswer(idx)}
+                            >
+                              {busyAction === `explain:${msg.id}` ? (
+                                <ActivityIndicator
+                                  size="small"
+                                  color={colors.accentText}
+                                />
+                              ) : (
+                                <Ionicons
+                                  name="help-circle-outline"
+                                  size={14}
+                                  color={colors.accentText}
+                                />
+                              )}
+                              <Text style={styles.bubbleBtnText}>
+                                {msg.explanation
+                                  ? msg.revealedTranslation
+                                    ? 'Ocultar explicación'
+                                    : 'Ver explicación'
+                                  : 'Explicar mi respuesta'}
+                              </Text>
+                            </Pressable>
+                          </>
+                        ) : null}
                       </View>
                     ) : null}
                   </View>
                 </View>
+
+                {!isBot &&
+                msg.correctedFullSentenceEn &&
+                !msg.isUnintelligibleAudio ? (
+                  <CorrectedSentencePracticeCard
+                    sentence={msg.correctedFullSentenceEn}
+                    isSpeaking={playingId === `${msg.id}:corrected`}
+                    isLoadingTts={loadingTtsId === `${msg.id}:corrected`}
+                    disabled={busyAction !== null || isRecording}
+                    onListen={() =>
+                      speakForScenario(
+                        activeScenario,
+                        msg.correctedFullSentenceEn!,
+                        `${msg.id}:corrected`
+                      )
+                    }
+                    onPracticeVoice={() =>
+                      void handleStartRec(false, { oneShotTap: true })
+                    }
+                  />
+                ) : null}
 
                 {!isBot && msg.explanation && msg.revealedTranslation ? (
                   <ExplainAnswerPanel
@@ -1702,31 +1743,6 @@ export default function RoleplaysScreen() {
           ) : null}
         </ScrollView>
 
-        <TurnSubtitlesBar
-          enabled={profile?.subtitles_enabled ?? true}
-          speakerLabel={activeScenario.character.name}
-          tutorLabel={activeScenario.character.name}
-          lastUserText={
-            [...messages]
-              .reverse()
-              .find(
-                (m) =>
-                  m.role === 'user' && !m.textEn.startsWith('🎤 Analizando audio')
-              )?.textEn ?? null
-          }
-          lastBotText={
-            [...messages].reverse().find((m) => m.role === 'bot')?.textEn ?? null
-          }
-          lastBotTranslationEs={
-            [...messages].reverse().find((m) => m.role === 'bot')?.textEsHint ??
-            null
-          }
-          isRecording={isRecording}
-          isTranscribing={busyAction === 'send'}
-          isBotSpeaking={playingId !== null}
-          onToggleEnabled={() => void toggleSubtitles()}
-        />
-
         <View style={styles.footer}>
           <View style={styles.pttModeRow}>
             <View style={styles.pttToggleGroup}>
@@ -1768,7 +1784,7 @@ export default function RoleplaysScreen() {
             </Text>
           </View>
 
-          {isRecording && captureMode === 'tap' ? (
+          {isRecording && (captureMode === 'tap' || oneShotTapRec) ? (
             <View style={styles.recBox}>
               <AudioWaveform
                 level={recStatus.level}
@@ -1804,49 +1820,6 @@ export default function RoleplaysScreen() {
               ) : null}
 
               <View style={styles.inputRow}>
-                {captureMode === 'hold' ? (
-                  <Pressable
-                    style={[
-                      styles.pttHoldBtn,
-                      isRecording && styles.pttHoldBtnRecording,
-                    ]}
-                    disabled={busyAction !== null && !isRecording}
-                    onPressIn={() => {
-                      if (busyAction !== null || isRecording) return;
-                      holdPressedRef.current = true;
-                      void handleStartRec(true);
-                    }}
-                    onPressOut={() => {
-                      holdPressedRef.current = false;
-                      if (recorderRef.current.isRecording) {
-                        void handleStopRec();
-                      }
-                    }}
-                  >
-                    <Ionicons name="mic" size={18} color={colors.onAccent} />
-                    <Text style={styles.pttHoldBtnText}>
-                      {isRecording ? 'Suelta para enviar' : 'Mantén para hablar'}
-                    </Text>
-                  </Pressable>
-                ) : (
-                  <Pressable
-                    style={styles.micHeroBtn}
-                    disabled={busyAction !== null}
-                    onPress={() => void handleStartRec(false)}
-                  >
-                    <Ionicons name="mic" size={22} color={colors.onAccent} />
-                  </Pressable>
-                )}
-
-                {isRecording && captureMode === 'hold' ? (
-                  <Pressable
-                    style={styles.cancelRecBtn}
-                    onPress={() => void handleCancelRec()}
-                  >
-                    <Text style={styles.cancelRecText}>Cancelar</Text>
-                  </Pressable>
-                ) : null}
-
                 <TextInput
                   style={styles.textInput}
                   value={inputText}
@@ -1879,6 +1852,49 @@ export default function RoleplaysScreen() {
                     />
                   )}
                 </Pressable>
+
+                {isRecording && captureMode === 'hold' ? (
+                  <Pressable
+                    style={styles.cancelRecBtn}
+                    onPress={() => void handleCancelRec()}
+                  >
+                    <Text style={styles.cancelRecText}>Cancelar</Text>
+                  </Pressable>
+                ) : null}
+
+                {captureMode === 'hold' ? (
+                  <Pressable
+                    style={[
+                      styles.pttHoldBtn,
+                      isRecording && styles.pttHoldBtnRecording,
+                    ]}
+                    disabled={busyAction !== null && !isRecording}
+                    onPressIn={() => {
+                      if (busyAction !== null || isRecording) return;
+                      holdPressedRef.current = true;
+                      void handleStartRec(true);
+                    }}
+                    onPressOut={() => {
+                      holdPressedRef.current = false;
+                      if (recorderRef.current.isRecording) {
+                        void handleStopRec();
+                      }
+                    }}
+                  >
+                    <Ionicons name="mic" size={18} color={colors.onAccent} />
+                    <Text style={styles.pttHoldBtnText}>
+                      {isRecording ? 'Suelta' : 'Mantén'}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    style={styles.micHeroBtn}
+                    disabled={busyAction !== null}
+                    onPress={() => void handleStartRec(false)}
+                  >
+                    <Ionicons name="mic" size={22} color={colors.onAccent} />
+                  </Pressable>
+                )}
               </View>
             </>
           )}

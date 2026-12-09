@@ -17,9 +17,17 @@ import {
 } from '../config/envCore';
 import { ensurePlayableWavBase64 } from './audioUtils';
 import {
+  isUnintelligibleAudioResponse,
+} from '../domain/audioTurnHelpers';
+import {
+  AVATAR_STYLE_OPTIONS,
   getAvatarStyleMeta,
   getOtherAvatarNames,
 } from '../domain/avatarConfig';
+import {
+  enforceSpeakerIdentity,
+  sanitizeRoleplayMissionPersona,
+} from '../domain/identityGuard';
 import {
   buildCustomRoleplayScenarioFromGenerated,
   validateCustomRoleplayDraft,
@@ -790,20 +798,22 @@ export class GeminiService {
     const isChallenge = packet.unidad_en_curso.challenge_mode;
     const isReview = packet.modo_practica === 'unit_review';
     const tutorName = packet.preferencias_tutor.tutor_name;
+    const otherNames = getOtherAvatarNames(packet.preferencias_tutor.avatar_style);
     const prompt = [
       'Start the voice session automatically now.',
-      `Greet the student naturally in English as ${tutorName} (matching your visible profile avatar) according to nivel_actual and base_accent.`,
+      `STRICT IDENTITY: You are "${tutorName}" (matching your visible profile avatar). NEVER introduce yourself as ${otherNames.join(' or ')} or any other name, even in CHALLENGE MODE roleplay.`,
+      `Greet the student naturally in English as ${tutorName} according to nivel_actual and base_accent.`,
       'Propose 3 authentic multi-word native conversational chunks/collocations in "session_chunks" (never isolated words) suited to unidad_en_curso and nivel_actual.',
       isReview
         ? `GUIDED REVIEW MODE (${packet.unidad_en_curso.id}, level ${packet.nivel_actual}): Start Turn 1 of a ${packet.review_state?.min_turns ?? 5}-${packet.review_state?.max_turns ?? 6} turn review session strictly calibrated to level ${packet.nivel_actual} (NOT a single-question recap). Briefly welcome the student back to "${packet.unidad_en_curso.title}" and ask Question 1 covering its core grammar/vocabulary.`
         : isChallenge
-          ? `CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately as ${tutorName} in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.`
+          ? `CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately as ${tutorName} (never use ${otherNames.join(' or ')}) in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.`
           : 'Briefly reference resumen_ultima_sesion or steer naturally toward one hidden target in errores_objetivo_silenciosos_mistake_bank WITHOUT announcing it explicitly, and ask an inviting opening question centered on unidad_en_curso.',
       'Choose a warm "tutor_emotion" (usually "happy", "encouraging", or "playful").',
-      'For this greeting turn: set transcription_user="", has_errors=false, corrections=[], pronunciation_feedback="", pronunciation_tip=null, uk_difference=null, turn_8_mini_summary=null, chunks_used_correctly=[], drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
+      'For this greeting turn: set transcription_user="", audio_unintelligible=false, has_errors=false, corrected_full_sentence_en=null, corrections=[], pronunciation_feedback="", pronunciation_tip=null, uk_difference=null, turn_8_mini_summary=null, chunks_used_correctly=[], drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
     ].join(' ');
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'tutor_greeting',
       model: modelOverride,
       systemInstruction,
@@ -812,6 +822,32 @@ export class GeminiService {
       zodSchema: TutorTurnResponseZodSchema,
       maxOutputTokens: 1200,
     });
+
+    const sanitizedData: TutorTurnResponse = {
+      ...res.data,
+      tutor_reply_en: enforceSpeakerIdentity(
+        res.data.tutor_reply_en,
+        tutorName,
+        otherNames
+      ),
+      tutor_reply_es_hint: enforceSpeakerIdentity(
+        res.data.tutor_reply_es_hint,
+        tutorName,
+        otherNames
+      ),
+      roleplay_mission: res.data.roleplay_mission
+        ? {
+            ...res.data.roleplay_mission,
+            tutor_persona: sanitizeRoleplayMissionPersona(
+              res.data.roleplay_mission.tutor_persona,
+              tutorName,
+              otherNames
+            ),
+          }
+        : res.data.roleplay_mission,
+    };
+
+    return { ...res, data: sanitizedData };
   }
 
   async startMistakeDrill(
@@ -830,18 +866,22 @@ export class GeminiService {
     };
     const systemInstruction = buildTutorSystemInstruction(drillPacket);
     const focus = drillPacket.focus_mistake;
+    const tutorName = drillPacket.preferencias_tutor.tutor_name;
+    const otherNames = getOtherAvatarNames(
+      drillPacket.preferencias_tutor.avatar_style
+    );
     const prompt = [
-      'Start Turn 1 of a Pimsleur-style Active Oral Recall drill (3 to 5 brisk spoken turns total).',
+      `Start Turn 1 of a Pimsleur-style Active Oral Recall drill (3 to 5 brisk spoken turns total) as ${tutorName} (never call yourself ${otherNames.join(' or ')}).`,
       focus
         ? `Target mistake #${focus.id} (${focus.category}): learner previously said "${focus.user_said}" instead of "${focus.corrected}".`
         : 'Guide the learner to produce the target grammar/pronunciation structure aloud from memory.',
       'Present a fast realistic everyday scenario/question that obliges the student to produce the corrected structure aloud FROM MEMORY.',
       'STRICT ANTI-SPOILER RULE: NEVER write or reveal focus_mistake.corrected or focus_mistake.natural_native_version inside tutor_reply_en or tutor_reply_es_hint.',
       'Set "tutor_emotion" to "encouraging" or "playful" to keep energy high.',
-      'For Turn 1: set transcription_user="", has_errors=false, corrections=[], pronunciation_feedback="", drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
+      'For Turn 1: set transcription_user="", audio_unintelligible=false, has_errors=false, corrected_full_sentence_en=null, corrections=[], pronunciation_feedback="", drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
     ].join(' ');
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'mistake_drill',
       model: modelOverride,
       systemInstruction,
@@ -850,6 +890,21 @@ export class GeminiService {
       zodSchema: TutorTurnResponseZodSchema,
       maxOutputTokens: 1100,
     });
+
+    const sanitizedData: TutorTurnResponse = {
+      ...res.data,
+      tutor_reply_en: enforceSpeakerIdentity(
+        res.data.tutor_reply_en,
+        tutorName,
+        otherNames
+      ),
+      tutor_reply_es_hint: enforceSpeakerIdentity(
+        res.data.tutor_reply_es_hint,
+        tutorName,
+        otherNames
+      ),
+    };
+    return { ...res, data: sanitizedData };
   }
 
   async sendTutorTurn(params: {
@@ -881,7 +936,18 @@ export class GeminiService {
     };
 
     const systemInstruction = buildTutorSystemInstruction(enrichedPacket);
-    const cues: string[] = [];
+    const tutorName = enrichedPacket.preferencias_tutor.tutor_name;
+    const otherNames = getOtherAvatarNames(
+      enrichedPacket.preferencias_tutor.avatar_style
+    );
+    const cues: string[] = [
+      `[IDENTIDAD OBLIGATORIA: Eres "${tutorName}"; NUNCA te llames ${otherNames.join(' ni ')} ni otro nombre, incluso en misión roleplay.]`,
+    ];
+    if (params.audio) {
+      cues.push(
+        '[AUDIO ESTUDIANTE ADJUNTO — REGLA ANTI-ALUCINACIÓN: Transcribe LITERALMENTE solo voz humana audible en transcription_user. Si está vacío, en silencio o ininteligible, devuelve audio_unintelligible=true, transcription_user="", unit_progress_delta=0, drill_turn_passed=false, resolved_mistake_ids=[]. Si SÍ hay habla y NO es 100% correcta/natural, rellena SIEMPRE corrected_full_sentence_en con la frase completa correcta para practicarla al instante.]'
+      );
+    }
     if (
       enrichedPacket.active_session_chunks &&
       enrichedPacket.active_session_chunks.length > 0
@@ -934,7 +1000,7 @@ export class GeminiService {
         ? 'mistake_drill'
         : 'tutor_turn');
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType,
       model: params.modelOverride,
       systemInstruction,
@@ -944,6 +1010,55 @@ export class GeminiService {
       maxOutputTokens: 1450,
       audioDurationMs: params.audio?.durationMs ?? 0,
     });
+
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+
+    const sanitized: TutorTurnResponse = {
+      ...res.data,
+      tutor_reply_en: enforceSpeakerIdentity(
+        res.data.tutor_reply_en,
+        tutorName,
+        otherNames
+      ),
+      tutor_reply_es_hint: enforceSpeakerIdentity(
+        res.data.tutor_reply_es_hint,
+        tutorName,
+        otherNames
+      ),
+      roleplay_mission: res.data.roleplay_mission
+        ? {
+            ...res.data.roleplay_mission,
+            tutor_persona: sanitizeRoleplayMissionPersona(
+              res.data.roleplay_mission.tutor_persona,
+              tutorName,
+              otherNames
+            ),
+          }
+        : res.data.roleplay_mission,
+      ...(isUnintelligible
+        ? {
+            transcription_user: '',
+            audio_unintelligible: true,
+            has_errors: false,
+            corrected_full_sentence_en: null,
+            corrections: [],
+            word_corrections: [],
+            drill_turn_passed:
+              enrichedPacket.modo_practica === 'mistake_drill' ? false : null,
+            unit_progress_delta: 0,
+            unit_mastered: false,
+            mini_challenge_score: 0,
+            resolved_mistake_ids: [],
+            chunks_used_correctly: [],
+          }
+        : {}),
+    };
+
+    return { ...res, data: sanitized };
   }
 
   async generateShadowingPhrase(
@@ -975,6 +1090,7 @@ export class GeminiService {
   async evaluateShadowingAttempt(params: {
     packet: TutorContextPacket;
     targetPhrase: string;
+    patternFocusEs?: string;
     text?: string;
     audio?: {
       base64: string;
@@ -992,12 +1108,21 @@ export class GeminiService {
     const parts: Part[] = [
       {
         text: [
-          `SHADOWING EVALUATION MODE. Target phrase: "${params.targetPhrase}".`,
+          `SHADOWING & PRONUNCIATION VERDICT MODE. Target phrase: "${params.targetPhrase}".`,
+          params.patternFocusEs
+            ? `Target phonetic focus to check strictly: "${params.patternFocusEs}".`
+            : '',
           params.text
             ? `Student attempt text: "${params.text}"`
-            : 'Listen closely to the student audio and evaluate how closely their pronunciation, rhythm, linking, and intonation matched the target phrase.',
-          'Mark passed=true when overall_score >= 75.',
-        ].join('\n'),
+            : 'Listen closely to the student audio. Transcribe LITERALLY ONLY the words actually spoken (NEVER copy targetPhrase if silent or unintelligible; instead set audio_unintelligible=true, transcription_user="", overall_score=0, passed=false and ask gently to retry).',
+          'DECIDE STRICTLY whether pronunciation is good enough to pass (`passed=true`) or must be repeated (`passed=false`):',
+          '- Set `passed=true` ONLY if the learner spoke all key words clearly AND produced the target sound pattern well without obvious Spanish-interference mistakes (such as epenthetic "e-stop"/"e-school", dropped final consonants, flat vowel length, or mispronounced target words).',
+          '- If `passed=true`: explain clearly IN SPANISH inside `what_sounded_great` WHY their pronunciation worked (specific sounds, rhythm, stress, or linking that sounded right), and leave `retry_focus_es` empty or a tiny optional tip.',
+          '- If `passed=false`: explain clearly IN SPANISH inside `retry_focus_es` (and `pronunciation_tip` if helpful) WHICH exact word/sound failed and HOW to articulate it so they can repeat until it sounds right.',
+          'ALL feedback fields (`what_sounded_great`, `retry_focus_es`, `pronunciation_tip`, `connected_speech_tip`) MUST BE IN SPANISH (never English).',
+        ]
+          .filter(Boolean)
+          .join('\n'),
       },
     ];
 
@@ -1010,7 +1135,7 @@ export class GeminiService {
       });
     }
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'tutor_turn',
       model: params.modelOverride,
       systemInstruction,
@@ -1020,6 +1145,34 @@ export class GeminiService {
       maxOutputTokens: 650,
       audioDurationMs: params.audio?.durationMs ?? 0,
     });
+
+    if (
+      params.audio &&
+      isUnintelligibleAudioResponse({
+        sentAudio: true,
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      })
+    ) {
+      return {
+        ...res,
+        data: {
+          ...res.data,
+          transcription_user: '',
+          audio_unintelligible: true,
+          overall_score: 0,
+          intonation_score: 0,
+          rhythm_score: 0,
+          passed: false,
+          what_sounded_great: '',
+          retry_focus_es:
+            res.data.retry_focus_es ||
+            'No se detectó voz en el audio. Graba de nuevo hablando cerca del micrófono.',
+        },
+      };
+    }
+
+    return res;
   }
 
   async rephraseSimpler(params: {
@@ -1253,8 +1406,8 @@ export class GeminiService {
       '1. NORMAL FLOW vs FLEXIBLE COACHING PAUSE (CRITICAL): By default, stay smoothly in character inside "bot_reply_en" (2-4 relaxed spoken sentences with gentle humor when natural) and set "is_coaching_pause"=false. HOWEVER, if the learner steps out of the scene (in Spanish or English) to ask how to pronounce or intonate something, how to say something naturally, why a phrase works a certain way, OR explicitly asks you to evaluate their pronunciation/audio/phrase: IMMEDIATELY PAUSE the character and answer directly as a warm bilingual coach! Set "is_coaching_pause"=true, give clear English example sentences in "bot_reply_en" (and invite them to retry or resume the scene), write the FULL clear Spanish explanation with syllable stress/phonetic tips in "bot_reply_es_hint", and fill "pronunciation_tip" with concrete phonetic/intonation advice.',
       '2. In "bot_reply_es_hint", write the complete faithful Spanish translation of EVERY sentence in "bot_reply_en" (or the full Spanish coaching explanation + translation when "is_coaching_pause"=true).',
       '3. In "vocab_highlights", return up to 6 key English words or expressions from SCENARIO VOCABULARY TARGET (or super useful conversational idioms) that appear VERBATIM inside your "bot_reply_en", with natural Spanish translation.',
-      '4. If the learner sent audio, transcribe it verbatim in "transcription_user". When the audio contains noticeable Spanish-speaker pronunciation/intonation pitfalls or when the learner asks for evaluation, summarize practical guidance in "pronunciation_tip".',
-      '5. For any grammar, vocabulary, or phrasing errors in "transcription_user": set "has_errors"=true and fill "word_corrections" with the EXACT wrong word(s)/substring inside "transcription_user" ("wrong"), how it should be said naturally ("right"), and a concise Spanish "explanation_es" — so the UI can underline the exact wrong words directly inside the learner bubble.',
+      '4. STRICT AUDIO ANTI-HALLUCINATION: If the learner sent audio, transcribe LITERALLY ONLY actually audible human speech in "transcription_user". NEVER guess or copy from previous turns when the audio is silent, empty, noise-only, or unintelligible; instead set "transcription_user"="", "audio_unintelligible"=true, "has_errors"=false, "word_corrections"=[], "corrections"=[], "corrected_full_sentence_en"=null, "mission_completed"=false and hold "mission_progress" steady while politely asking them to repeat. When speech IS audible, summarize practical pronunciation guidance in "pronunciation_tip" if needed.',
+      '5. CORRECTIONS & COMPLETE SENTENCE PRACTICE: Whenever "transcription_user" is NOT 100% correct or natural (grammar, vocabulary, phrasing, OR pronunciation issue), set "corrected_full_sentence_en" to the COMPLETE natural corrected English sentence so the learner can listen and practice it right away (return null ONLY when completely correct or "audio_unintelligible"=true). Also set "has_errors"=true and fill "word_corrections" with the EXACT wrong word(s)/substring inside "transcription_user" ("wrong"), how it should be said naturally ("right"), and a concise Spanish "explanation_es".',
       '6. Advance "mission_progress" realistically from 0 to 100 across up to 6 turns (HOLD "mission_progress" steady and keep "mission_completed"=false while "is_coaching_pause"=true so coaching pauses never waste the scene). Set "mission_completed"=true when the learner solves the mission naturally or reaches the final normal turn, and fill "completion_feedback_es" in Spanish.',
       params.extraInstructions?.trim()
         ? `EXTRA USER PREFERENCES: ${params.extraInstructions.trim()}`
@@ -1283,7 +1436,7 @@ export class GeminiService {
       'Set transcription_user="", has_errors=false, word_corrections=[], corrections=[], pronunciation_tip=null, is_coaching_pause=false, mission_progress=10, mission_completed=false, completion_feedback_es=null.',
     ].join(' ');
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'tutor_greeting',
       model: params.modelOverride,
       systemInstruction,
@@ -1292,6 +1445,26 @@ export class GeminiService {
       zodSchema: RoleplayTurnResponseZodSchema,
       maxOutputTokens: 1200,
     });
+
+    const otherAvatarNames = AVATAR_STYLE_OPTIONS.map((a) => a.name).filter(
+      (n) => n.toLowerCase() !== params.scenario.character.name.trim().toLowerCase()
+    );
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        bot_reply_en: enforceSpeakerIdentity(
+          res.data.bot_reply_en,
+          params.scenario.character.name,
+          otherAvatarNames
+        ),
+        bot_reply_es_hint: enforceSpeakerIdentity(
+          res.data.bot_reply_es_hint,
+          params.scenario.character.name,
+          otherAvatarNames
+        ),
+      },
+    };
   }
 
   async sendScenarioRoleplayTurn(params: {
@@ -1330,10 +1503,16 @@ export class GeminiService {
         created_at: '',
       }));
 
+    const otherAvatarNames = AVATAR_STYLE_OPTIONS.map((a) => a.name).filter(
+      (n) => n.toLowerCase() !== params.scenario.character.name.trim().toLowerCase()
+    );
+    const identityCue = `[IDENTIDAD DE ROL: Eres "${params.scenario.character.name}". NUNCA uses ${otherAvatarNames.join(' ni ')} ni otro nombre distinto.]`;
     const isFinalTurn = params.turnNumber >= params.scenario.maxTurns;
-    const contextCue = isFinalTurn
-      ? `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns} — FINAL TURN]: React in character, wrap up the scene smoothly with humor, set mission_progress=100, mission_completed=true, and write a warm personalized summary in completion_feedback_es — UNLESS the learner is asking a coaching/pronunciation/usage/evaluation question (in which case pause character, set is_coaching_pause=true, keep mission_completed=false, and answer/evaluate directly).`
-      : `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns}]: React dynamically in character (is_coaching_pause=false), include scenario vocabulary inside bot_reply_en + vocab_highlights, highlight exact wrong substrings of transcription_user in word_corrections, and update mission_progress (target ~${Math.min(90, params.turnNumber * 16)}). If the learner asks a direct pronunciation/intonation/usage question or asks to evaluate a phrase/audio, set is_coaching_pause=true, answer/evaluate directly, and hold mission_progress steady.`;
+    const contextCue = (
+      isFinalTurn
+        ? `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns} — FINAL TURN]: ${identityCue} React in character, wrap up the scene smoothly with humor, set mission_progress=100, mission_completed=true, and write a warm personalized summary in completion_feedback_es — UNLESS audio_unintelligible=true OR the learner is asking a coaching/pronunciation/usage/evaluation question (in which case pause character, set is_coaching_pause=true, keep mission_completed=false, and answer/evaluate directly).`
+        : `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns}]: ${identityCue} React dynamically in character (is_coaching_pause=false), include scenario vocabulary inside bot_reply_en + vocab_highlights, highlight exact wrong substrings of transcription_user in word_corrections, populate corrected_full_sentence_en whenever not 100% correct, and update mission_progress (target ~${Math.min(90, params.turnNumber * 16)}). If the learner asks a direct pronunciation/intonation/usage question or asks to evaluate a phrase/audio, set is_coaching_pause=true, answer/evaluate directly, and hold mission_progress steady.`
+    );
 
     const contents = buildSlidingWindowContents(mappedHistory, {
       text: params.text,
@@ -1341,7 +1520,7 @@ export class GeminiService {
       contextCue,
     });
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'tutor_turn',
       model: params.modelOverride,
       systemInstruction,
@@ -1351,6 +1530,44 @@ export class GeminiService {
       maxOutputTokens: 1450,
       audioDurationMs: params.audio?.durationMs ?? 0,
     });
+
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+    const keepCharacterName = !res.data.is_coaching_pause;
+    const sanitizedData: RoleplayTurnResponse = {
+      ...res.data,
+      bot_reply_en: keepCharacterName
+        ? enforceSpeakerIdentity(
+            res.data.bot_reply_en,
+            params.scenario.character.name,
+            otherAvatarNames
+          )
+        : res.data.bot_reply_en,
+      bot_reply_es_hint: keepCharacterName
+        ? enforceSpeakerIdentity(
+            res.data.bot_reply_es_hint,
+            params.scenario.character.name,
+            otherAvatarNames
+          )
+        : res.data.bot_reply_es_hint,
+      ...(isUnintelligible
+        ? {
+            transcription_user: '',
+            audio_unintelligible: true,
+            has_errors: false,
+            corrected_full_sentence_en: null,
+            corrections: [],
+            word_corrections: [],
+            mission_completed: false,
+            completion_feedback_es: null,
+          }
+        : {}),
+    };
+
+    return { ...res, data: sanitizedData };
   }
 
   async explainUserAnswer(params: {
@@ -1421,9 +1638,9 @@ export class GeminiService {
         ? `User preferences: ${params.extraInstructions.trim()}`
         : '',
       'Rules:',
-      '1. If audio is present, transcribe it verbatim in transcription_user; if text is given, copy it to transcription_user.',
+      '1. If audio is present, transcribe LITERALLY ONLY actually audible human speech in transcription_user. If the audio is silent, empty, or unintelligible, NEVER guess or invent words: set audio_unintelligible=true, transcription_user="", word_corrections=[], corrections=[], corrected_full_sentence_en=null, and politely ask them to try recording again. If text is given, copy it to transcription_user and set audio_unintelligible=false.',
       '2. Reply warmly with light humor in 2-3 natural English sentences ("reply_en") and put its complete Spanish translation in "reply_es".',
-      '3. Mark up to 4 useful words/phrases from "reply_en" in "vocab_highlights" and any wrong substrings from "transcription_user" in "word_corrections".',
+      '3. Mark up to 4 useful words/phrases from "reply_en" in "vocab_highlights" and any wrong substrings from "transcription_user" in "word_corrections". Whenever the learner answer is NOT 100% correct or natural (grammar, vocabulary, or pronunciation), fill "corrected_full_sentence_en" with the COMPLETE corrected English sentence.',
       '4. FLEXIBLE COACHING: If the learner asks a direct question (in Spanish or English) about pronunciation, intonation, how to say something naturally, or explicitly asks you to evaluate their spoken/written English, answer and evaluate directly first (give clear spoken model sentences in "reply_en" and full practical phonetic/usage explanations in Spanish inside "reply_es").',
       params.text ? `Learner written answer: "${params.text}"` : '',
     ]
@@ -1440,7 +1657,7 @@ export class GeminiService {
       });
     }
 
-    return this.executeWithFallback({
+    const res = await this.executeWithFallback({
       callType: 'tutor_turn',
       model: params.modelOverride,
       contents: [{ role: 'user', parts }],
@@ -1449,6 +1666,38 @@ export class GeminiService {
       maxOutputTokens: 900,
       audioDurationMs: params.audio?.durationMs ?? 0,
     });
+
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        reply_en: enforceSpeakerIdentity(
+          res.data.reply_en,
+          tutorMeta.name,
+          otherNames
+        ),
+        reply_es: enforceSpeakerIdentity(
+          res.data.reply_es,
+          tutorMeta.name,
+          otherNames
+        ),
+        ...(isUnintelligible
+          ? {
+              transcription_user: '',
+              audio_unintelligible: true,
+              corrected_full_sentence_en: null,
+              word_corrections: [],
+              corrections: [],
+            }
+          : {}),
+      },
+    };
   }
 
   async synthesizeSpeech(params: {

@@ -1,5 +1,4 @@
 import {
-  Captions,
   Ear,
   Eye,
   EyeOff,
@@ -26,7 +25,17 @@ import {
   REVIEW_MAX_TURNS,
   ROLEPLAY_MAX_TURNS,
 } from '../../../src/domain/acquisitionHelpers';
-import { getAvatarStyleMeta, resolveAvatarState } from '../../../src/domain/avatarConfig';
+import {
+  getAvatarStyleMeta,
+  getOtherAvatarNames,
+  resolveAvatarState,
+} from '../../../src/domain/avatarConfig';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../../../src/domain/audioTurnHelpers';
+import { enforceSpeakerIdentity } from '../../../src/domain/identityGuard';
 import type { DailyPlanStep } from '../../../src/domain/dailyPlanEngine';
 import type {
   VocabHighlightItem,
@@ -44,12 +53,14 @@ import type {
 } from '../../../src/domain/tutorSchemas';
 import type {
   ActionableSessionSummary,
+  AvatarStyle,
   ChatHistoryEntry,
   CurriculumUnit,
   MistakeRecord,
   TutorEmotion,
 } from '../../../src/domain/types';
 import { ChunksGoalBar } from '../components/ChunksGoalBar';
+import { CorrectedSentencePracticeCard } from '../components/CorrectedSentencePracticeCard';
 import { DailyPlanCard } from '../components/DailyPlanCard';
 import { DesktopAvatar } from '../components/DesktopAvatar';
 import { ExplainAnswerPanel } from '../components/ExplainAnswerPanel';
@@ -60,7 +71,6 @@ import {
 } from '../components/InteractiveBubbleText';
 import { MissionCard } from '../components/MissionCard';
 import { SessionSummaryModal } from '../components/SessionSummaryModal';
-import { TurnSubtitlesBar } from '../components/TurnSubtitlesBar';
 import {
   DesktopAudioRecorder,
   formatRecordingDuration,
@@ -93,6 +103,8 @@ interface ChatTurnItem {
   corrections: TutorCorrection[];
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   explanation?: ExplainAnswerResponse;
   explanationOpen?: boolean;
   pronunciationTip: string | null;
@@ -149,13 +161,25 @@ function makeUid(prefix: string): string {
 
 function mapEntryToTurn(
   entry: ChatHistoryEntry,
-  revealedDefault: boolean
+  revealedDefault: boolean,
+  avatarStyle: AvatarStyle = 'alex'
 ): ChatTurnItem {
+  const avatarMeta = getAvatarStyleMeta(avatarStyle);
+  const otherNames = getOtherAvatarNames(avatarMeta.id);
+  const textEn =
+    entry.role === 'tutor'
+      ? enforceSpeakerIdentity(entry.text_en, avatarMeta.name, otherNames)
+      : entry.text_en;
+  const textEsHint =
+    entry.role === 'tutor' && entry.text_es_hint
+      ? enforceSpeakerIdentity(entry.text_es_hint, avatarMeta.name, otherNames)
+      : entry.text_es_hint ?? undefined;
+
   return {
     id: `hist-${entry.id}`,
     role: entry.role,
-    textEn: entry.text_en,
-    textEsHint: entry.text_es_hint ?? undefined,
+    textEn,
+    textEsHint,
     revealedText: entry.role === 'user' ? true : revealedDefault,
     revealedTranslation: false,
     corrections: parseHistoryCorrections(entry.corrections_json),
@@ -182,7 +206,7 @@ export function TutorView({
   const [sessionUid, setSessionUid] = useState(() => makeUid('sess'));
   const [messages, setMessages] = useState<ChatTurnItem[]>(() =>
     bootstrap.todayHistory.map((e) =>
-      mapEntryToTurn(e, !profile.audio_first_mode)
+      mapEntryToTurn(e, !profile.audio_first_mode, profile.avatar_style)
     )
   );
   const [sessionChunks, setSessionChunks] = useState<SessionChunkItem[]>(
@@ -224,6 +248,7 @@ export function TutorView({
   const [shadowingTextVisible, setShadowingTextVisible] = useState(false);
 
   const [captureMode, setCaptureMode] = useState<'tap' | 'hold'>('hold');
+  const [oneShotTapRec, setOneShotTapRec] = useState(false);
   const [recTarget, setRecTarget] = useState<'chat' | 'shadowing' | null>(null);
   const [recStatus, setRecStatus] = useState<DesktopRecordingStatus>({
     durationMs: 0,
@@ -654,6 +679,57 @@ export function TutorView({
         turnNumberInSession: turnInWindow,
       });
 
+      const isUnintelligible =
+        Boolean(res.audioUnintelligible) ||
+        isUnintelligibleAudioResponse({
+          sentAudio: Boolean(audioClip),
+          audioUnintelligible: res.response.audio_unintelligible,
+          transcriptionUser: res.response.transcription_user,
+        });
+
+      const resolvedUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.finalUserText;
+
+      if (isUnintelligible) {
+        const retryTurn: ChatTurnItem = {
+          id: makeUid('tut'),
+          role: 'tutor',
+          textEn: res.response.tutor_reply_en,
+          textEsHint: res.response.tutor_reply_es_hint,
+          revealedText: true,
+          revealedTranslation: false,
+          corrections: [],
+          vocabHighlights: res.response.vocab_highlights,
+          pronunciationTip: null,
+          ukDifference: null,
+          connectedSpeechTip: null,
+          turn8MiniSummary: null,
+        };
+        setMessages((prev) => [
+          ...prev.map((m) =>
+            m.id === optimisticId
+              ? {
+                  ...m,
+                  textEn: resolvedUserText,
+                  wordCorrections: [],
+                  corrections: [],
+                  correctedFullSentenceEn: null,
+                  isUnintelligibleAudio: true,
+                }
+              : m
+          ),
+          retryTurn,
+        ]);
+        setTutorEmotion('encouraging');
+        setStatusBanner(
+          'No se detectó voz en el audio. Graba de nuevo hablando cerca del micrófono.'
+        );
+        onBootstrapChange(res.bootstrap);
+        speakMessage(res.response.tutor_reply_en, undefined, retryTurn.id);
+        return;
+      }
+
       const isPause = Boolean(res.response.is_coaching_pause);
       if (isReviewActive && !isPause) {
         setReviewTurn((t) => Math.min(REVIEW_MAX_TURNS, t + 1));
@@ -678,8 +754,38 @@ export function TutorView({
         }
       }
 
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible: false,
+        userText: resolvedUserText,
+        correctedFullSentenceEn: res.response.corrected_full_sentence_en,
+        hasErrors: res.response.has_errors,
+        corrections: res.response.corrections,
+        wordCorrections: res.response.word_corrections,
+        pronunciationTip: res.response.pronunciation_tip,
+        pronunciationFeedback: res.response.pronunciation_feedback,
+      });
+
       const tutorTurn: ChatTurnItem = {
-        ...mapEntryToTurn(res.tutorHistoryEntry, !audioFirst || isPause),
+        ...(res.tutorHistoryEntry
+          ? mapEntryToTurn(
+              res.tutorHistoryEntry,
+              !audioFirst || isPause,
+              profile.avatar_style
+            )
+          : {
+              id: makeUid('tut'),
+              role: 'tutor',
+              textEn: res.response.tutor_reply_en,
+              textEsHint: res.response.tutor_reply_es_hint,
+              revealedText: !audioFirst || isPause,
+              revealedTranslation: false,
+              corrections: res.response.corrections,
+              pronunciationTip: res.response.pronunciation_tip ?? null,
+              ukDifference: res.response.uk_difference ?? null,
+              connectedSpeechTip: res.response.connected_speech_tip ?? null,
+              turn8MiniSummary: res.response.turn_8_mini_summary ?? null,
+            }),
         ...(isPause ? { revealedTranslation: true } : {}),
         vocabHighlights: res.response.vocab_highlights,
       };
@@ -688,9 +794,11 @@ export function TutorView({
           m.id === optimisticId
             ? {
                 ...m,
-                textEn: res.finalUserText,
+                textEn: resolvedUserText,
                 wordCorrections: res.response.word_corrections,
                 corrections: res.response.corrections,
+                correctedFullSentenceEn,
+                isUnintelligibleAudio: false,
               }
             : m
         ),
@@ -787,25 +895,32 @@ export function TutorView({
     }
   };
 
-  const handleStartRecording = async (target: 'chat' | 'shadowing') => {
+  const handleStartRecording = async (
+    target: 'chat' | 'shadowing',
+    options?: { oneShotTap?: boolean }
+  ) => {
     if (busy || recTarget !== null) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
+    const useOneShot = Boolean(options?.oneShotTap);
+    setOneShotTapRec(useOneShot);
     await stopTutorSpeech();
     try {
       await recorderRef.current.startRecording({
         onStatus: setRecStatus,
         onMaxDurationReached: () => void handleStopRecording(target),
       });
-      if (target === 'chat' && captureMode === 'hold' && !holdPressedRef.current) {
+      if (target === 'chat' && captureMode === 'hold' && !useOneShot && !holdPressedRef.current) {
         await recorderRef.current.cancelRecording();
         setRecTarget(null);
+        setOneShotTapRec(false);
         return;
       }
       setRecTarget(target);
     } catch (err) {
       holdPressedRef.current = false;
       setRecTarget(null);
+      setOneShotTapRec(false);
       setErrorBanner(
         err instanceof Error
           ? err.message
@@ -817,6 +932,7 @@ export function TutorView({
   const handleStopRecording = async (targetOverride?: 'chat' | 'shadowing') => {
     const target = targetOverride ?? recTarget;
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     if (!recorderRef.current.isRecording) {
       setRecTarget(null);
       return;
@@ -839,6 +955,7 @@ export function TutorView({
 
   const handleCancelRecording = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     await recorderRef.current.cancelRecording();
     setRecTarget(null);
   };
@@ -994,13 +1111,6 @@ export function TutorView({
     } finally {
       setActiveAction(null);
     }
-  };
-
-  const handleToggleSubtitles = async () => {
-    const next = await window.tutorApi.updateProfile({
-      subtitles_enabled: !profile.subtitles_enabled,
-    });
-    onBootstrapChange(next);
   };
 
   const handleToggleDailyPlanStep = async (stepId: string) => {
@@ -1484,47 +1594,51 @@ export function TutorView({
                     </button>
                   ) : null}
 
-                  <button
-                    type="button"
-                    className="btn-ghost-sm"
-                    disabled={
-                      loadingTtsId !== null && loadingTtsId !== `${msg.id}:tts`
-                    }
-                    onClick={() =>
-                      speakMessage(msg.textEn, undefined, `${msg.id}:tts`)
-                    }
-                  >
-                    {loadingTtsId === `${msg.id}:tts` ? (
-                      <Loader2 className="spin" size={13} />
-                    ) : playingTtsId === `${msg.id}:tts` ? (
-                      <Square size={13} />
-                    ) : (
-                      <Volume2 size={13} />
-                    )}
-                    {loadingTtsId === `${msg.id}:tts`
-                      ? 'Cargando...'
-                      : playingTtsId === `${msg.id}:tts`
-                        ? 'Detener'
-                        : 'Escuchar ejemplo'}
-                  </button>
+                  {!msg.isUnintelligibleAudio ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={
+                          loadingTtsId !== null && loadingTtsId !== `${msg.id}:tts`
+                        }
+                        onClick={() =>
+                          speakMessage(msg.textEn, undefined, `${msg.id}:tts`)
+                        }
+                      >
+                        {loadingTtsId === `${msg.id}:tts` ? (
+                          <Loader2 className="spin" size={13} />
+                        ) : playingTtsId === `${msg.id}:tts` ? (
+                          <Square size={13} />
+                        ) : (
+                          <Volume2 size={13} />
+                        )}
+                        {loadingTtsId === `${msg.id}:tts`
+                          ? 'Cargando...'
+                          : playingTtsId === `${msg.id}:tts`
+                            ? 'Detener'
+                            : 'Escuchar ejemplo'}
+                      </button>
 
-                  <button
-                    type="button"
-                    className="btn-ghost-sm"
-                    disabled={busy}
-                    onClick={() => void handleExplainAnswer(idx)}
-                  >
-                    {activeAction === 'explain' ? (
-                      <Loader2 className="spin" size={13} />
-                    ) : (
-                      <HelpCircle size={13} />
-                    )}
-                    {msg.explanation
-                      ? msg.explanationOpen
-                        ? 'Ocultar explicación'
-                        : 'Ver explicación'
-                      : 'Explicar mi respuesta'}
-                  </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={busy}
+                        onClick={() => void handleExplainAnswer(idx)}
+                      >
+                        {activeAction === 'explain' ? (
+                          <Loader2 className="spin" size={13} />
+                        ) : (
+                          <HelpCircle size={13} />
+                        )}
+                        {msg.explanation
+                          ? msg.explanationOpen
+                            ? 'Ocultar explicación'
+                            : 'Ver explicación'
+                          : 'Explicar mi respuesta'}
+                      </button>
+                    </>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1592,6 +1706,27 @@ export function TutorView({
               ) : null}
             </div>
 
+            {msg.role === 'user' &&
+            msg.correctedFullSentenceEn &&
+            !msg.isUnintelligibleAudio ? (
+              <CorrectedSentencePracticeCard
+                sentence={msg.correctedFullSentenceEn}
+                isSpeaking={playingTtsId === `${msg.id}:corrected`}
+                isLoadingTts={loadingTtsId === `${msg.id}:corrected`}
+                disabled={busy || recTarget !== null}
+                onListen={() =>
+                  speakMessage(
+                    msg.correctedFullSentenceEn!,
+                    undefined,
+                    `${msg.id}:corrected`
+                  )
+                }
+                onPracticeVoice={() =>
+                  void handleStartRecording('chat', { oneShotTap: true })
+                }
+              />
+            ) : null}
+
             {msg.role === 'user' && msg.explanation && msg.explanationOpen ? (
               <div style={{ alignSelf: 'flex-end', maxWidth: '82%' }}>
                 <ExplainAnswerPanel
@@ -1656,40 +1791,6 @@ export function TutorView({
         </div>
       ) : null}
 
-        {(() => {
-          const lastUserTurn = [...messages]
-            .reverse()
-            .find((m) => m.role === 'user');
-          const lastTutorTurn = [...messages]
-            .reverse()
-            .find((m) => m.role === 'tutor');
-          const tutorDisplayName = getAvatarStyleMeta(profile.avatar_style).name;
-          return (
-            <TurnSubtitlesBar
-              enabled={profile.subtitles_enabled}
-              speakerLabel={tutorDisplayName}
-              tutorLabel={tutorDisplayName}
-              lastUserText={lastUserTurn?.textEn ?? null}
-              lastBotText={
-                lastTutorTurn
-                  ? lastTutorTurn.revealedText
-                    ? lastTutorTurn.textEn
-                    : 'Audio reproducido (pulsa "Ver texto" para mostrar subtítulo en inglés)'
-                  : null
-              }
-              lastBotTranslationEs={
-                lastTutorTurn?.revealedTranslation
-                  ? lastTutorTurn.textEsHint ?? null
-                  : null
-              }
-              isRecording={recTarget === 'chat'}
-              isTranscribing={activeAction === 'send'}
-              isBotSpeaking={isSpeaking}
-              onToggleEnabled={() => void handleToggleSubtitles()}
-            />
-          );
-        })()}
-
       <div className="tutor-footer stack-xs">
         <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
           <button
@@ -1731,22 +1832,13 @@ export function TutorView({
               ? 'Voz: Pulsar para hablar'
               : 'Voz: Tocar ON/OFF'}
           </button>
-
-          <button
-            type="button"
-            className={`btn-ghost-sm ${profile.subtitles_enabled ? 'active' : ''}`}
-            onClick={() => void handleToggleSubtitles()}
-          >
-            <Captions size={14} />
-            Subtítulos: {profile.subtitles_enabled ? 'ON' : 'OFF'}
-          </button>
         </div>
 
         <div className="muted tiny">
           Micrófono cerrado por defecto · Solo graba cuando lo activas y envía tu audio a Gemini al enviarlo.
         </div>
 
-        {recTarget === 'chat' && captureMode === 'tap' ? (
+        {recTarget === 'chat' && (captureMode === 'tap' || oneShotTapRec) ? (
           <div className="recording-bar row-between gap-sm">
             <div className="row gap-sm" style={{ flex: 1 }}>
               <span className="rec-dot" />
@@ -1780,58 +1872,6 @@ export function TutorView({
           </div>
         ) : (
             <div className="row gap-sm">
-              {captureMode === 'hold' ? (
-                <>
-                  <button
-                    type="button"
-                    className={`btn ${
-                      recTarget === 'chat' ? 'btn-danger' : 'btn-mic-hero'
-                    }`}
-                    disabled={busy}
-                    onPointerDown={(e) => {
-                      if (busy || recTarget !== null) return;
-                      e.currentTarget.setPointerCapture?.(e.pointerId);
-                      holdPressedRef.current = true;
-                      void handleStartRecording('chat');
-                    }}
-                    onPointerUp={() => {
-                      holdPressedRef.current = false;
-                      if (recorderRef.current.isRecording) {
-                        void handleStopRecording('chat');
-                      }
-                    }}
-                    onPointerCancel={() => {
-                      holdPressedRef.current = false;
-                      void handleCancelRecording();
-                    }}
-                  >
-                    <Mic size={17} />
-                    {recTarget === 'chat'
-                      ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
-                      : 'Mantén pulsado'}
-                  </button>
-                  {recTarget === 'chat' ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void handleCancelRecording()}
-                    >
-                      Cancelar
-                    </button>
-                  ) : null}
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-mic-hero"
-                  disabled={busy}
-                  onClick={() => void handleStartRecording('chat')}
-                  title="Hablar con el micrófono"
-                >
-                  <Mic size={17} /> Hablar
-                </button>
-              )}
-
               <input
                 className="input"
                 value={inputText}
@@ -1861,6 +1901,57 @@ export function TutorView({
                 )}
                 {activeAction === 'send' ? 'Enviando...' : 'Enviar'}
               </button>
+
+              {captureMode === 'hold' && recTarget === 'chat' ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleCancelRecording()}
+                >
+                  Cancelar
+                </button>
+              ) : null}
+
+              {captureMode === 'hold' ? (
+                <button
+                  type="button"
+                  className={`btn ${
+                    recTarget === 'chat' ? 'btn-danger' : 'btn-mic-hero'
+                  }`}
+                  disabled={busy}
+                  onPointerDown={(e) => {
+                    if (busy || recTarget !== null) return;
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    holdPressedRef.current = true;
+                    void handleStartRecording('chat');
+                  }}
+                  onPointerUp={() => {
+                    holdPressedRef.current = false;
+                    if (recorderRef.current.isRecording) {
+                      void handleStopRecording('chat');
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    holdPressedRef.current = false;
+                    void handleCancelRecording();
+                  }}
+                >
+                  <Mic size={17} />
+                  {recTarget === 'chat'
+                    ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
+                    : 'Mantén pulsado'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-mic-hero"
+                  disabled={busy}
+                  onClick={() => void handleStartRecording('chat')}
+                  title="Hablar con el micrófono"
+                >
+                  <Mic size={17} /> Hablar
+                </button>
+              )}
             </div>
           )}
         </div>

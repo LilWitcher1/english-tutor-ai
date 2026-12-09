@@ -6,7 +6,11 @@ import { afterEach, describe, it } from 'node:test';
 import { resetStoredApiKeysMemoryForTests } from '../../src/config/apiKeyStore';
 import { resetDriveSyncMemoryForTests } from '../../src/config/driveSyncStore';
 import { getEnvStatus, getGeminiKeys } from '../../src/config/env';
-import { appendActiveTurn } from '../../src/db/repositories/sessionRepo';
+import {
+  appendActiveTurn,
+  countActiveTurns,
+} from '../../src/db/repositories/sessionRepo';
+import { NO_AUDIO_LABEL_ES } from '../../src/domain/audioTurnHelpers';
 import {
   GeminiRateLimitError,
   resetFreeKeyCooldownForTests,
@@ -1356,6 +1360,77 @@ describe('Desktop Windows backend (100% offline mocks)', () => {
     });
     assert.equal(localOutcome.summarized, true);
     assert.equal(localOutcome.actionable?.source, 'local');
+
+    backend.dispose();
+  });
+
+  it('handles audio_unintelligible=true in DesktopBackendService.sendTutorTurn without logging fake turns or advancing progress', async () => {
+    envSnapshot = clearProcessGeminiEnv();
+    const dir = makeTempDir('tutor-win-silent-');
+    const db = new DesktopSqliteAdapter(path.join(dir, 'silent.db'));
+    openDbs.push(db);
+    const keyStorage = createDesktopKeyStorageAdapter(
+      path.join(dir, 'keys.enc.json'),
+      createFakeDpapiCrypto()
+    );
+    const ttsCache = new DesktopTtsDiskCache(path.join(dir, 'tts'));
+
+    const fakeGemini: GeminiClientFactory = () => ({
+      models: {
+        generateContent: async () => ({
+          text: JSON.stringify({
+            tutor_reply_en: "I didn't catch any audio. Please try speaking again!",
+            tutor_reply_es_hint:
+              'No escuché ningún audio. ¡Intenta hablar de nuevo!',
+            transcription_user: '',
+            audio_unintelligible: true,
+            has_errors: false,
+            corrected_full_sentence_en: null,
+            corrections: [],
+            pronunciation_feedback: '',
+            drill_turn_passed: true,
+            unit_progress_delta: 20,
+            unit_mastered: true,
+            mini_challenge_score: 90,
+            resolved_mistake_ids: [],
+          }),
+          usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 30 },
+        }),
+      },
+    });
+
+    const backend = new DesktopBackendService({
+      db,
+      keyStorage,
+      ttsCache,
+      dbPath: path.join(dir, 'silent.db'),
+      clientFactory: fakeGemini,
+    });
+
+    await backend.saveApiKeys({ freeKey: FAKE_FREE_KEY });
+    const boot = await backend.getBootstrapState();
+    const unitId = boot.currentUnit?.id ?? 'A0-01';
+    const initialScore = boot.currentUnit?.mastery_score ?? 0;
+
+    const silentResult = await backend.sendTutorTurn({
+      sessionUid: 'sess-win-silent',
+      unitId,
+      audio: {
+        base64: 'QUFBQUFBQUFBQUFBQUFB',
+        mimeType: 'audio/webm',
+        durationMs: 1200,
+      },
+      turnNumberInSession: 1,
+    });
+
+    assert.equal(silentResult.audioUnintelligible, true);
+    assert.equal(silentResult.finalUserText, NO_AUDIO_LABEL_ES);
+    assert.equal(silentResult.drillPassed, false);
+    assert.equal(silentResult.progressOutcome.previousScore, initialScore);
+    assert.equal(silentResult.progressOutcome.newScore, initialScore);
+    assert.equal(silentResult.userHistoryEntry, null);
+    assert.equal(silentResult.tutorHistoryEntry, null);
+    assert.equal(await countActiveTurns(db, 'sess-win-silent'), 0);
 
     backend.dispose();
   });

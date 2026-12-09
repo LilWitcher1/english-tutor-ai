@@ -2,6 +2,7 @@ import type { SupportedAudioMimeType } from '../../../src/services/promptBuilder
 
 export const MAX_RECORDING_DURATION_MS = 45_000;
 export const MIN_RECORDING_DURATION_MS = 350;
+export const DESKTOP_SILENCE_PEAK_THRESHOLD = 0.035;
 
 export interface DesktopRecordedClip {
   base64: string;
@@ -55,6 +56,8 @@ export class DesktopAudioRecorder {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private maxReached = false;
+  private peakLevel = 0;
+  private levelSampleCount = 0;
 
   get isRecording(): boolean {
     return this.recorder !== null && this.recorder.state === 'recording';
@@ -111,6 +114,8 @@ export class DesktopAudioRecorder {
     this.geminiMime = geminiMime;
     this.startedAtMs = Date.now();
     this.maxReached = false;
+    this.peakLevel = 0;
+    this.levelSampleCount = 0;
 
     try {
       const ctx = new AudioContext();
@@ -149,6 +154,8 @@ export class DesktopAudioRecorder {
         }
         const rms = Math.sqrt(sumSq / dataArray.length);
         level = Math.max(0, Math.min(1, Number((rms * 4.5).toFixed(3))));
+        this.levelSampleCount += 1;
+        this.peakLevel = Math.max(this.peakLevel, level);
       }
       callbacks?.onStatus?.({ durationMs, level });
 
@@ -167,6 +174,23 @@ export class DesktopAudioRecorder {
 
     const durationMs = Math.max(0, Date.now() - this.startedAtMs);
     const mimeType = this.geminiMime;
+
+    if (this.analyser) {
+      const sampleBuf = new Uint8Array(this.analyser.frequencyBinCount);
+      this.analyser.getByteTimeDomainData(sampleBuf);
+      let sumSq = 0;
+      for (let i = 0; i < sampleBuf.length; i += 1) {
+        const centered = (sampleBuf[i] - 128) / 128;
+        sumSq += centered * centered;
+      }
+      const rms = Math.sqrt(sumSq / sampleBuf.length);
+      const instantLevel = Math.max(0, Math.min(1, Number((rms * 4.5).toFixed(3))));
+      this.levelSampleCount += 1;
+      this.peakLevel = Math.max(this.peakLevel, instantLevel);
+    }
+
+    const hadSamples = this.levelSampleCount > 0;
+    const peak = this.peakLevel;
 
     const blob = await new Promise<Blob>((resolve, reject) => {
       rec.onstop = () => {
@@ -188,6 +212,12 @@ export class DesktopAudioRecorder {
     if (durationMs < MIN_RECORDING_DURATION_MS) {
       throw new Error(
         'Grabación demasiado corta. Habla al menos medio segundo antes de detener.'
+      );
+    }
+
+    if (hadSamples && peak < DESKTOP_SILENCE_PEAK_THRESHOLD) {
+      throw new Error(
+        'No se detectó voz en el audio (silencio). Comprueba tu micrófono y vuelve a intentarlo.'
       );
     }
 

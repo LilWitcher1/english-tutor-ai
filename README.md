@@ -24,7 +24,7 @@
 | :---: | :---: |
 | ![Inicio Windows Claro](./docs/screenshots/home-desktop-light.png) | ![Inicio Windows Oscuro](./docs/screenshots/home-desktop-dark.png) |
 
-| Tutor IA + Subtítulos por turno + Avatar 3D | Roleplays + Creador de escenarios IA |
+| Tutor IA + Avatar interactivo animado | Roleplays + Creador de escenarios IA |
 | :---: | :---: |
 | ![Tutor IA Oscuro](./docs/screenshots/tutor-dark.png) | ![Roleplays Claro](./docs/screenshots/roleplays-light.png) |
 
@@ -57,16 +57,16 @@ Entra en la última versión publicada en GitHub Releases:
 
 ### Rediseño completo con los 2 estilos de Google Stitch (`Claro` y `Oscuro`)
 - **Pantalla de Inicio nueva y amigable** en Windows y Android: saludo claro, acceso de 1 toque al **Plan diario**, selector de **objetivo personal**, botones grandes táctiles (**Charla libre**, **Situaciones reales**, **Pronunciación y SRS**, **Mini-historias**), tarjeta Hero de llamada al tutor y cambio instantáneo entre **Claro** (alabastro limpio con acentos ciruela y menta) y **Oscuro** (pizarra cómoda con lavanda y menta).
-- **Avatares rediseñados en sintonía con Stitch**: nuevos retratos 3D estilizados para **Alex**, **Maya** y **Nova** (con coherencia de identidad en el prompt del LLM, halo reactivo de voz/pensamiento/escucha y ecualizador menta animado al hablar) e iconos *squircle* actualizados para todos los personajes de roleplay.
+- **Avatares rediseñados en sintonía con Stitch**: nuevos retratos 3D estilizados para **Alex**, **Maya** y **Nova** con **animaciones vivas en tiempo real** (parpadeo, respiración, expresiones faciales, halo reactivo y ecualizador menta al hablar/pensar/escuchar), coherencia estricta entre miniatura, nombre y persona de roleplay e iconos *squircle* actualizados.
 
 ### 6 nuevas mejoras educativas y de experiencia
 1. **Plan diario personalizado (~10 min)**: secuencia concreta de 4 actividades reales adaptada a tu nivel CEFR, objetivo personal, unidad en curso, errores pendientes del SRS y actividad del día, con progreso en tiempo real y respaldo local sin conexión.
 2. **Resumen accionable al cerrar sesión**: resume qué hiciste bien, 1–2 puntos concretos de mejora, expresiones/errores para repasar y recomendación para la siguiente sesión, usando solo métricas reales de sesión (sin inventar puntuaciones sintéticas) y opción de guardado local si falla la IA.
-3. **Subtítulos por turno y «Pulsar para hablar» fiable**: panel de subtítulos activable/desactivable que distingue claramente **Tú** vs **Tutor / Personaje** usando las transcripciones por turno, junto a control seguro *Mantén para hablar* / *Toque manual* y aviso claro de privacidad de micrófono.
-4. **Práctica específica de pronunciación**: rutina que prioriza errores recurrentes de pronunciación de `mistake_bank` y patrones fonéticos de tu unidad para escuchar modelo (`1.0x`/`0.8x`), revisar guía práctica, grabar tu voz, escucharla y registrar el progreso en SQLite + SRS (con evaluación cualitativa orientativa opcional de Gemini).
+3. **Control «Pulsar para hablar» fiable, detección de silencio y corrección instantánea**: micrófono ubicado cómodamente a la derecha (*Mantén para hablar* / *Toque manual*), protección contra audios vacíos o inentendibles (`🔇 No hay audio detectado`) sin respuestas inventadas, traducción bajo demanda en cada burbuja y tarjeta interactiva de **oración completa corregida** debajo de tus mensajes con errores para escucharla y repetirla al instante.
+4. **Práctica específica de pronunciación evaluada por la IA**: rutina que prioriza errores recurrentes de `mistake_bank` y patrones fonéticos de tu unidad para escuchar modelo (`1.0x`/`0.8x`), revisar guía práctica, grabar tu voz y reproducir `Escuchar mi voz` sin fallos; al detener la grabación, **Gemini evalúa automáticamente** el audio, explica en español por qué quedó bien o qué corregir exactamente y manda repetir hasta aprobar (sumando `+5 XP` y avanzando el SRS solo cuando la IA aprueba).
 5. **Objetivos del alumno y ruta personalizada**: elige tu meta (*Conversación cotidiana*, *Viajar*, *Entrevistas de trabajo*, *Inglés profesional*, *Exámenes* o *Inglés general*) al inicio o en Ajustes para adaptar ejemplos, plan diario y ranking de roleplays sin perder tu nivel CEFR como referencia.
 6. **Creador de roleplays propios**: diseña escenarios a medida indicando contexto, objetivo e interlocutor (+ dificultad CEFR, acento y tono), validados por esquema estructurado de Gemini y listos para jugar, guardar, continuar, reiniciar o eliminar.
-- Además: pausas flexibles en medio de cualquier rol para preguntar dudas de pronunciación o uso real del inglés, y cierre inmediato de tooltips al tocar fuera.
+- Además: navegación directa corregida a **Ruta CEFR A0 → C2** y **Mini-historias** en Android, pausas flexibles en medio de cualquier rol para preguntar dudas de pronunciación o uso real del inglés, y cierre inmediato de tooltips al tocar fuera.
 
 ---
 

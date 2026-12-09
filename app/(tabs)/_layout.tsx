@@ -89,18 +89,6 @@ export default function TabsLayout() {
           ),
         }}
       />
-      <Tabs.Screen
-        name="stories"
-        options={{
-          href: null,
-        }}
-      />
-      <Tabs.Screen
-        name="roadmap"
-        options={{
-          href: null,
-        }}
-      />
     </Tabs>
   );
 }

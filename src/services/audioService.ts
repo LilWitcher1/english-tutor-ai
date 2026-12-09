@@ -5,7 +5,17 @@ import { stopTutorSpeech } from './ttsService';
 export const VAD_ENABLED = false as const;
 export const MAX_RECORDING_DURATION_MS = 45_000;
 export const MIN_RECORDING_DURATION_MS = 350;
+export const SILENCE_PEAK_LEVEL_THRESHOLD = 0.06;
 export const RECORDING_MIME_TYPE: SupportedAudioMimeType = 'audio/m4a';
+
+export class AudioSilenceError extends Error {
+  constructor(
+    message = 'No se detectó audio (silencio). Mantén pulsado el micrófono y habla con claridad.'
+  ) {
+    super(message);
+    this.name = 'AudioSilenceError';
+  }
+}
 
 export const ANDROID_RECORDING_CONFIG: RecordingOptions = {
   directory: 'cache',
@@ -150,8 +160,9 @@ export function formatRecordingDuration(ms: number): string {
 
 export function validateRecordedClip(
   durationMs: number,
-  base64: string
-): { ok: true } | { ok: false; error: string } {
+  base64: string,
+  options?: { peakLevel?: number; meteringSampleCount?: number }
+): { ok: true } | { ok: false; error: string; isSilent?: boolean } {
   if (durationMs < MIN_RECORDING_DURATION_MS) {
     return {
       ok: false,
@@ -165,6 +176,18 @@ export function validateRecordedClip(
       error: 'No se capturó audio válido desde el micrófono.',
     };
   }
+  if (
+    options &&
+    (options.meteringSampleCount ?? 0) > 0 &&
+    (options.peakLevel ?? 0) < SILENCE_PEAK_LEVEL_THRESHOLD
+  ) {
+    return {
+      ok: false,
+      error:
+        'No se detectó audio (silencio). Mantén pulsado el micrófono y habla con claridad.',
+      isSilent: true,
+    };
+  }
   return { ok: true };
 }
 
@@ -175,6 +198,8 @@ export class ManualAudioRecorder {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private startedAtMs: number = 0;
   private maxReachedTriggered = false;
+  private peakLevel = 0;
+  private meteringSampleCount = 0;
 
   constructor(adapter?: AudioRecorderNativeAdapter) {
     this.adapter = adapter ?? defaultNativeAdapter();
@@ -221,6 +246,8 @@ export class ManualAudioRecorder {
     this.activeRecorder = recorder;
     this.startedAtMs = Date.now();
     this.maxReachedTriggered = false;
+    this.peakLevel = 0;
+    this.meteringSampleCount = 0;
 
     this.pollTimer = setInterval(() => {
       if (!this.activeRecorder) return;
@@ -230,6 +257,10 @@ export class ManualAudioRecorder {
           ? status.durationMillis
           : Math.max(0, Date.now() - this.startedAtMs);
       const level = normalizeMeteringDb(status.metering);
+      if (typeof status.metering === 'number' && Number.isFinite(status.metering)) {
+        this.meteringSampleCount += 1;
+        this.peakLevel = Math.max(this.peakLevel, level);
+      }
       callbacks?.onStatus?.({ durationMs, level });
 
       if (
@@ -252,6 +283,16 @@ export class ManualAudioRecorder {
     this.activeRecorder = null;
 
     const preStopStatus = recorder.getStatus();
+    if (
+      typeof preStopStatus.metering === 'number' &&
+      Number.isFinite(preStopStatus.metering)
+    ) {
+      this.meteringSampleCount += 1;
+      this.peakLevel = Math.max(
+        this.peakLevel,
+        normalizeMeteringDb(preStopStatus.metering)
+      );
+    }
     try {
       await recorder.stop();
     } finally {
@@ -277,8 +318,14 @@ export class ManualAudioRecorder {
       this.adapter.deleteFile(uri);
     }
 
-    const check = validateRecordedClip(durationMs, base64);
+    const check = validateRecordedClip(durationMs, base64, {
+      peakLevel: this.peakLevel,
+      meteringSampleCount: this.meteringSampleCount,
+    });
     if (!check.ok) {
+      if (check.isSilent) {
+        throw new AudioSilenceError(check.error);
+      }
       throw new Error(check.error);
     }
 

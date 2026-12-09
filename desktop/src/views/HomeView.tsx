@@ -236,7 +236,7 @@ export function HomeView({
               </h2>
               <p className="home-hero-desc">
                 {currentUnit
-                  ? `Unidad en curso: ${currentUnit.title}. Practica por voz pulsando para hablar o texto con subtítulos por turno y correcciones reales.`
+                  ? `Unidad en curso: ${currentUnit.title}. Practica por voz pulsando para hablar o por texto con traducción y correcciones reales.`
                   : 'Conversa por voz o texto y recibe guía clara de pronunciación y expresiones naturales al instante.'}
               </p>
 
@@ -468,7 +468,7 @@ export function HomeView({
               <ArrowRight size={16} color="var(--muted)" />
             </div>
             <div className="home-mode-sub">
-              Ajusta avatar, subtítulos por turno, copias de seguridad y BYOK.
+              Ajusta avatar, traducción en burbujas, copias de seguridad y BYOK.
             </div>
           </button>
         </section>

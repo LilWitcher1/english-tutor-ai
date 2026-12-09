@@ -1,7 +1,6 @@
 import {
   ArrowLeft,
   Award,
-  Captions,
   Eye,
   EyeOff,
   HelpCircle,
@@ -22,6 +21,11 @@ import type {
   PersistedRoleplayMessage,
   SavedRoleplaySession,
 } from '../../../src/db/repositories/roleplaySessionRepo';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../../../src/domain/audioTurnHelpers';
 import {
   CUSTOM_ROLEPLAY_TONES,
   validateCustomRoleplayDraft,
@@ -48,6 +52,7 @@ import {
   type CEFRLevel,
   type TutorEmotion,
 } from '../../../src/domain/types';
+import { CorrectedSentencePracticeCard } from '../components/CorrectedSentencePracticeCard';
 import { ExplainAnswerPanel } from '../components/ExplainAnswerPanel';
 import { FeedbackCard } from '../components/FeedbackCard';
 import {
@@ -55,7 +60,6 @@ import {
   InteractiveUserText,
 } from '../components/InteractiveBubbleText';
 import { RoleplayCharacterIcon } from '../components/RoleplayCharacterIcon';
-import { TurnSubtitlesBar } from '../components/TurnSubtitlesBar';
 import {
   DesktopAudioRecorder,
   formatRecordingDuration,
@@ -81,6 +85,8 @@ interface RoleplayMessage {
   revealedTranslation: boolean;
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   corrections: TutorCorrection[];
   pronunciationTip?: string | null;
   isCoachingPause?: boolean;
@@ -154,6 +160,7 @@ export function RoleplaysView({
   const recorderRef = useRef(new DesktopAudioRecorder());
   const holdPressedRef = useRef(false);
   const [captureMode, setCaptureMode] = useState<'tap' | 'hold'>('hold');
+  const [oneShotTapRec, setOneShotTapRec] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recStatus, setRecStatus] = useState<DesktopRecordingStatus>({
     durationMs: 0,
@@ -406,30 +413,64 @@ export function RoleplaysView({
         awardXp: xpAwardedTotal === 0,
       });
 
-      const isPause = Boolean(res.response.is_coaching_pause);
+      const isUnintelligible =
+        Boolean(res.audioUnintelligible) ||
+        isUnintelligibleAudioResponse({
+          sentAudio: Boolean(audioClip),
+          audioUnintelligible: res.response.audio_unintelligible,
+          transcriptionUser: res.response.transcription_user,
+        });
+
+      const resolvedUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.finalUserText;
+
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible,
+        userText: resolvedUserText,
+        correctedFullSentenceEn: res.response.corrected_full_sentence_en,
+        hasErrors: res.response.has_errors,
+        corrections: res.response.corrections,
+        wordCorrections: res.response.word_corrections,
+        pronunciationTip: res.response.pronunciation_tip,
+      });
+
+      const isPause = Boolean(res.response.is_coaching_pause) || isUnintelligible;
       const botMsg: RoleplayMessage = {
         id: makeUid('rp-bot'),
         role: 'bot',
         textEn: res.response.bot_reply_en,
         textEsHint: res.response.bot_reply_es_hint,
-        mood: res.response.character_mood,
+        mood: isUnintelligible ? 'encouraging' : res.response.character_mood,
         revealedText: !audioFirst || isPause,
-        revealedTranslation: isPause,
+        revealedTranslation: isPause && !isUnintelligible,
         vocabHighlights: res.response.vocab_highlights,
-        corrections: res.response.corrections,
-        pronunciationTip: res.response.pronunciation_tip ?? null,
-        isCoachingPause: isPause,
+        corrections: isUnintelligible ? [] : res.response.corrections,
+        pronunciationTip: isUnintelligible ? null : res.response.pronunciation_tip ?? null,
+        isCoachingPause: Boolean(res.response.is_coaching_pause),
       };
 
       const userTurnMsg: RoleplayMessage = {
         ...optimisticMsg,
-        textEn: res.finalUserText,
-        wordCorrections: res.response.word_corrections,
-        corrections: res.response.corrections,
+        textEn: resolvedUserText,
+        wordCorrections: isUnintelligible ? [] : res.response.word_corrections,
+        corrections: isUnintelligible ? [] : res.response.corrections,
+        correctedFullSentenceEn,
+        isUnintelligibleAudio: isUnintelligible,
       };
       const priorMsgsSnapshot = messages;
       const nextMessages: RoleplayMessage[] = [...priorMsgsSnapshot, userTurnMsg, botMsg];
       setMessages(nextMessages);
+
+      if (isUnintelligible) {
+        onBootstrapChange(res.bootstrap);
+        setErrorBanner(
+          'No se detectó voz en el audio. Graba de nuevo hablando cerca del micrófono.'
+        );
+        speakForScenario(scenario, res.response.bot_reply_en, botMsg.id);
+        return;
+      }
 
       const nextTurnNumber = isPause
         ? turnNumber
@@ -534,25 +575,29 @@ export function RoleplaysView({
     }
   };
 
-  const handleStartRec = async () => {
+  const handleStartRec = async (options?: { oneShotTap?: boolean }) => {
     if (busyAction !== null || isRecording) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
+    const useOneShot = Boolean(options?.oneShotTap);
+    setOneShotTapRec(useOneShot);
     await stopTutorSpeech();
     try {
       await recorderRef.current.startRecording({
         onStatus: setRecStatus,
         onMaxDurationReached: () => void handleStopRec(),
       });
-      if (captureMode === 'hold' && !holdPressedRef.current) {
+      if (captureMode === 'hold' && !useOneShot && !holdPressedRef.current) {
         await recorderRef.current.cancelRecording();
         setIsRecording(false);
+        setOneShotTapRec(false);
         return;
       }
       setIsRecording(true);
     } catch (err) {
       holdPressedRef.current = false;
       setIsRecording(false);
+      setOneShotTapRec(false);
       setErrorBanner(
         err instanceof Error ? err.message : 'No se pudo acceder al micrófono.'
       );
@@ -561,6 +606,7 @@ export function RoleplaysView({
 
   const handleStopRec = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
       return;
@@ -579,15 +625,9 @@ export function RoleplaysView({
 
   const handleCancelRec = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     await recorderRef.current.cancelRecording();
     setIsRecording(false);
-  };
-
-  const handleToggleSubtitles = async () => {
-    const next = await window.tutorApi.updateProfile({
-      subtitles_enabled: !profile.subtitles_enabled,
-    });
-    onBootstrapChange(next);
   };
 
   useEffect(() => {
@@ -1251,38 +1291,61 @@ export function RoleplaysView({
                         </button>
                       ) : null}
 
-                      <button
-                        type="button"
-                        className="btn-ghost-sm"
-                        onClick={() =>
-                          speakForScenario(activeScenario, msg.textEn, ttsKey)
-                        }
-                      >
-                        <Volume2 size={13} />
-                        {playingId === ttsKey ? 'Detener' : 'Escuchar ejemplo'}
-                      </button>
+                      {!msg.isUnintelligibleAudio ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() =>
+                              speakForScenario(activeScenario, msg.textEn, ttsKey)
+                            }
+                          >
+                            <Volume2 size={13} />
+                            {playingId === ttsKey ? 'Detener' : 'Escuchar ejemplo'}
+                          </button>
 
-                      <button
-                        type="button"
-                        className="btn-ghost-sm"
-                        disabled={busyAction === `explain:${msg.id}`}
-                        onClick={() => void handleExplainAnswer(idx)}
-                      >
-                        {busyAction === `explain:${msg.id}` ? (
-                          <Loader2 className="spin" size={13} />
-                        ) : (
-                          <HelpCircle size={13} />
-                        )}
-                        {msg.explanation
-                          ? msg.revealedTranslation
-                            ? 'Ocultar explicación'
-                            : 'Ver explicación'
-                          : 'Explicar mi respuesta'}
-                      </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            disabled={busyAction === `explain:${msg.id}`}
+                            onClick={() => void handleExplainAnswer(idx)}
+                          >
+                            {busyAction === `explain:${msg.id}` ? (
+                              <Loader2 className="spin" size={13} />
+                            ) : (
+                              <HelpCircle size={13} />
+                            )}
+                            {msg.explanation
+                              ? msg.revealedTranslation
+                                ? 'Ocultar explicación'
+                                : 'Ver explicación'
+                              : 'Explicar mi respuesta'}
+                          </button>
+                        </>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
               </div>
+
+              {!isBot &&
+              msg.correctedFullSentenceEn &&
+              !msg.isUnintelligibleAudio ? (
+                <CorrectedSentencePracticeCard
+                  sentence={msg.correctedFullSentenceEn}
+                  isSpeaking={playingId === `${msg.id}:corrected`}
+                  isLoadingTts={loadingTtsId === `${msg.id}:corrected`}
+                  disabled={busyAction !== null || isRecording}
+                  onListen={() =>
+                    speakForScenario(
+                      activeScenario,
+                      msg.correctedFullSentenceEn!,
+                      `${msg.id}:corrected`
+                    )
+                  }
+                  onPracticeVoice={() => void handleStartRec({ oneShotTap: true })}
+                />
+              ) : null}
 
               {!isBot && msg.explanation && msg.revealedTranslation ? (
                 <div style={{ alignSelf: 'flex-end', maxWidth: '82%' }}>
@@ -1350,33 +1413,6 @@ export function RoleplaysView({
         {errorBanner ? <div className="banner-error">{errorBanner}</div> : null}
       </div>
 
-      {(() => {
-        const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-        const lastBot = [...messages].reverse().find((m) => m.role === 'bot');
-        return (
-          <TurnSubtitlesBar
-            enabled={profile.subtitles_enabled}
-            speakerLabel={activeScenario.character.name}
-            tutorLabel={activeScenario.character.name}
-            lastUserText={lastUser?.textEn ?? null}
-            lastBotText={
-              lastBot
-                ? lastBot.revealedText
-                  ? lastBot.textEn
-                  : `Audio de ${activeScenario.character.name} (pulsa "Ver texto" para subtítulo)`
-                : null
-            }
-            lastBotTranslationEs={
-              lastBot?.revealedTranslation ? lastBot.textEsHint ?? null : null
-            }
-            isRecording={isRecording}
-            isTranscribing={busyAction === 'send'}
-            isBotSpeaking={playingId !== null}
-            onToggleEnabled={() => void handleToggleSubtitles()}
-          />
-        );
-      })()}
-
       <footer className="tutor-footer stack-xs">
         <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
           <button
@@ -1390,20 +1426,12 @@ export function RoleplaysView({
               ? 'Voz: Pulsar para hablar'
               : 'Voz: Tocar ON/OFF'}
           </button>
-          <button
-            type="button"
-            className={`btn-ghost-sm ${profile.subtitles_enabled ? 'active' : ''}`}
-            onClick={() => void handleToggleSubtitles()}
-          >
-            <Captions size={14} />
-            Subtítulos: {profile.subtitles_enabled ? 'ON' : 'OFF'}
-          </button>
           <span className="muted tiny">
             Micrófono apagado · Solo se envía audio a Gemini al enviarlo
           </span>
         </div>
 
-        {isRecording && captureMode === 'tap' ? (
+        {isRecording && (captureMode === 'tap' || oneShotTapRec) ? (
           <div className="row-between recording-bar">
             <div className="row gap-sm">
               <span className="rec-dot" />
@@ -1431,54 +1459,6 @@ export function RoleplaysView({
           </div>
         ) : (
           <div className="input-row">
-            {captureMode === 'hold' ? (
-              <>
-                <button
-                  type="button"
-                  className={`btn ${isRecording ? 'btn-danger' : 'btn-mic-hero'}`}
-                  disabled={busyAction !== null}
-                  onPointerDown={(e) => {
-                    if (busyAction !== null || isRecording) return;
-                    e.currentTarget.setPointerCapture?.(e.pointerId);
-                    holdPressedRef.current = true;
-                    void handleStartRec();
-                  }}
-                  onPointerUp={() => {
-                    holdPressedRef.current = false;
-                    if (recorderRef.current.isRecording) {
-                      void handleStopRec();
-                    }
-                  }}
-                  onPointerCancel={() => {
-                    holdPressedRef.current = false;
-                    void handleCancelRec();
-                  }}
-                >
-                  <Mic size={16} />
-                  {isRecording
-                    ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
-                    : 'Mantén pulsado'}
-                </button>
-                {isRecording ? (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => void handleCancelRec()}
-                  >
-                    Cancelar
-                  </button>
-                ) : null}
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-mic-hero"
-                disabled={busyAction !== null}
-                onClick={() => void handleStartRec()}
-              >
-                <Mic size={16} /> Hablar
-              </button>
-            )}
             <input
               type="text"
               className="input"
@@ -1509,6 +1489,54 @@ export function RoleplaysView({
                 <Send size={16} />
               )}
             </button>
+
+            {captureMode === 'hold' && isRecording ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleCancelRec()}
+              >
+                Cancelar
+              </button>
+            ) : null}
+
+            {captureMode === 'hold' ? (
+              <button
+                type="button"
+                className={`btn ${isRecording ? 'btn-danger' : 'btn-mic-hero'}`}
+                disabled={busyAction !== null}
+                onPointerDown={(e) => {
+                  if (busyAction !== null || isRecording) return;
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                  holdPressedRef.current = true;
+                  void handleStartRec();
+                }}
+                onPointerUp={() => {
+                  holdPressedRef.current = false;
+                  if (recorderRef.current.isRecording) {
+                    void handleStopRec();
+                  }
+                }}
+                onPointerCancel={() => {
+                  holdPressedRef.current = false;
+                  void handleCancelRec();
+                }}
+              >
+                <Mic size={16} />
+                {isRecording
+                  ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
+                  : 'Mantén pulsado'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-mic-hero"
+                disabled={busyAction !== null}
+                onClick={() => void handleStartRec()}
+              >
+                <Mic size={16} /> Hablar
+              </button>
+            )}
           </div>
         )}
       </footer>

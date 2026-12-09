@@ -153,6 +153,7 @@ export interface SpeakTutorOptions {
 const MAX_CACHED_FILES = 60;
 const cachedAudioMap = new Map<string, CachedTtsAudio>();
 let lastCachedKey: string | null = null;
+let lastUserReplayFileUri: string | null = null;
 let activeAudioPlayer: AudioPlayerLike | null = null;
 let activePlaybackSub: { remove(): void } | null = null;
 let overrideDeps: HybridTtsDependencies = {};
@@ -241,8 +242,46 @@ async function defaultSetPlaybackAudioMode(): Promise<void> {
   await audioMod.setAudioModeAsync({
     allowsRecording: false,
     playsInSilentMode: true,
+    shouldRouteThroughEarpiece: false,
     interruptionMode: 'duckOthers',
   });
+}
+
+async function writeBase64File(
+  file: {
+    write: (
+      content: string | Uint8Array | ArrayBuffer,
+      options?: { encoding?: 'base64' | 'utf8' }
+    ) => Promise<void>;
+  },
+  cleanBase64: string
+): Promise<void> {
+  try {
+    await file.write(cleanBase64, { encoding: 'base64' });
+  } catch {
+    const bytes = base64ToBytes(cleanBase64);
+    const arrayBuffer = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer;
+    await file.write(arrayBuffer);
+  }
+}
+
+function cleanupLastUserReplayFile(): void {
+  if (!lastUserReplayFileUri) return;
+  const fsMod = getExpoFileSystemModule();
+  if (fsMod) {
+    try {
+      const prev = new fsMod.File(lastUserReplayFileUri);
+      if (prev.exists) {
+        prev.delete();
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  lastUserReplayFileUri = null;
 }
 
 function buildSafeCacheFileName(fileKey: string): string {
@@ -269,7 +308,7 @@ function defaultCacheStorage(): TtsCacheStorageLike {
         target.delete();
       }
       target.create({ overwrite: true, intermediates: true });
-      await target.write(base64ToBytes(base64Wav));
+      await writeBase64File(target, base64Wav);
       return target.uri;
     },
     exists(fileUri: string): boolean {
@@ -566,6 +605,7 @@ function releaseActivePlayer(): void {
 
 export async function stopTutorSpeech(): Promise<void> {
   releaseActivePlayer();
+  cleanupLastUserReplayFile();
   notifySpeakingState(false);
   const speech = getSpeechModule();
   if (!speech) return;
@@ -617,7 +657,11 @@ async function playLocalWavFile(
   });
 
   player.shouldCorrectPitch = true;
-  await player.seekTo(0);
+  try {
+    await player.seekTo(0);
+  } catch {
+    // Brand-new player starts at 0 even if seekTo resolves only after STATE_READY
+  }
   player.setPlaybackRate(clampSpeechRate(rate));
   notifySpeakingState(true);
   callbacks.onStart?.();
@@ -929,13 +973,17 @@ export async function playUserRecordedBase64(
   const fsMod = getExpoFileSystemModule();
   if (fsMod) {
     const ext = extensionForAudioMime(params.mimeType);
-    const target = new fsMod.File(fsMod.Paths.cache, `user_replay_clip.${ext}`);
+    const uniqueName = `user_replay_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}.${ext}`;
+    const target = new fsMod.File(fsMod.Paths.cache, uniqueName);
     if (target.exists) {
       target.delete();
     }
     target.create({ overwrite: true, intermediates: true });
-    await target.write(base64ToBytes(cleaned));
+    await writeBase64File(target, cleaned);
     fileUri = target.uri;
+    lastUserReplayFileUri = fileUri;
   } else {
     const storage = deps?.cacheStorage ?? overrideDeps.cacheStorage;
     if (!storage) {

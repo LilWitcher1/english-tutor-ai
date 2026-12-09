@@ -2216,3 +2216,64 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+/* --- Animated Stitch SVG Avatar & Corrected Sentence Practice Card --- */
+@keyframes avatarFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
+}
+
+.stitch-avatar-svg-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+
+.stitch-avatar-svg {
+  display: block;
+  animation: avatarFloat 2.8s ease-in-out infinite;
+}
+
+.stitch-avatar-svg-wrap.state-speaking .stitch-avatar-svg {
+  animation-duration: 0.72s;
+}
+
+.stitch-avatar-svg-wrap.state-thinking .stitch-avatar-svg {
+  animation-duration: 1.5s;
+}
+
+.corrected-practice-card {
+  align-self: flex-end;
+  max-width: 82%;
+  margin-top: 6px;
+  padding: 10px 13px;
+  border-radius: 14px;
+  background: var(--surface-1);
+  border: 1px solid var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.corrected-practice-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-text);
+}
+
+.corrected-practice-sentence {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.4;
+}

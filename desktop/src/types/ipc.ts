@@ -111,9 +111,10 @@ export interface DesktopSendTurnParams {
 
 export interface DesktopSendTurnResult {
   finalUserText: string;
+  audioUnintelligible?: boolean;
   response: TutorTurnResponse;
-  userHistoryEntry: ChatHistoryEntry;
-  tutorHistoryEntry: ChatHistoryEntry;
+  userHistoryEntry: ChatHistoryEntry | null;
+  tutorHistoryEntry: ChatHistoryEntry | null;
   updatedUsedChunks: string[];
   newlyMatchedChunks: string[];
   newlyResolvedMistakeIds: number[];
@@ -272,6 +273,7 @@ export interface DesktopTutorApi {
   evaluatePronunciationAudio(params: {
     unitId?: string | null;
     targetText: string;
+    patternFocusEs?: string;
     text?: string;
     audio?: {
       base64: string;
@@ -360,6 +362,7 @@ export interface DesktopTutorApi {
     awardXp?: boolean;
   }): Promise<{
     finalUserText: string;
+    audioUnintelligible?: boolean;
     response: RoleplayTurnResponse;
     xpAwarded: number;
     keyTier: ApiKeyTier;
@@ -408,6 +411,7 @@ export interface DesktopTutorApi {
     };
   }): Promise<{
     finalUserText: string;
+    audioUnintelligible?: boolean;
     response: StoryReflectionResponse;
     keyTier: ApiKeyTier;
     model: string;

@@ -17,6 +17,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { StoryProgressRecord } from '../../../src/db/repositories/storyProgressRepo';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../../../src/domain/audioTurnHelpers';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
@@ -34,6 +39,7 @@ import type {
   TutorCorrection,
 } from '../../../src/domain/tutorSchemas';
 import type { CEFRLevel } from '../../../src/domain/types';
+import { CorrectedSentencePracticeCard } from '../components/CorrectedSentencePracticeCard';
 import { ExplainAnswerPanel } from '../components/ExplainAnswerPanel';
 import {
   InteractiveBotText,
@@ -94,6 +100,8 @@ interface StoryReflectionTurn {
   userAudio?: DesktopRecordedClip;
   wordCorrections: WordCorrectionItem[];
   corrections: TutorCorrection[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   replyEn: string;
   replyEs: string;
   vocabHighlights: VocabHighlightItem[];
@@ -482,11 +490,37 @@ export function StoriesView({
         ...(trimmed ? { text: trimmed } : {}),
         ...(audioClip ? { audio: audioClip } : {}),
       });
-      setReflectionTurn({
-        userText: res.finalUserText,
-        ...(audioClip ? { userAudio: audioClip } : {}),
-        wordCorrections: res.response.word_corrections,
+      const isUnintelligible =
+        Boolean(res.audioUnintelligible) ||
+        isUnintelligibleAudioResponse({
+          sentAudio: Boolean(audioClip),
+          audioUnintelligible: res.response.audio_unintelligible,
+          transcriptionUser: res.response.transcription_user,
+        });
+
+      const resolvedUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.finalUserText;
+
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible,
+        userText: resolvedUserText,
+        correctedFullSentenceEn: res.response.corrected_full_sentence_en,
+        hasErrors:
+          res.response.corrections.length > 0 ||
+          res.response.word_corrections.length > 0,
         corrections: res.response.corrections,
+        wordCorrections: res.response.word_corrections,
+      });
+
+      setReflectionTurn({
+        userText: resolvedUserText,
+        ...(audioClip ? { userAudio: audioClip } : {}),
+        wordCorrections: isUnintelligible ? [] : res.response.word_corrections,
+        corrections: isUnintelligible ? [] : res.response.corrections,
+        correctedFullSentenceEn,
+        isUnintelligibleAudio: isUnintelligible,
         replyEn: res.response.reply_en,
         replyEs: res.response.reply_es,
         vocabHighlights: res.response.vocab_highlights,
@@ -1227,14 +1261,6 @@ export function StoriesView({
                       </div>
                     ) : (
                       <div className="input-row" style={{ marginTop: 4 }}>
-                        <button
-                          type="button"
-                          className="btn btn-mic-hero"
-                          disabled={busyAction !== null || recTarget !== null}
-                          onClick={() => void handleStartRec('reflection')}
-                        >
-                          <Mic size={15} /> Hablar
-                        </button>
                         <input
                           type="text"
                           className="input"
@@ -1262,6 +1288,14 @@ export function StoriesView({
                           ) : (
                             <Send size={15} />
                           )}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-mic-hero"
+                          disabled={busyAction !== null || recTarget !== null}
+                          onClick={() => void handleStartRec('reflection')}
+                        >
+                          <Mic size={15} /> Hablar
                         </button>
                       </div>
                     )
@@ -1294,25 +1328,60 @@ export function StoriesView({
                             </button>
                           ) : null}
 
-                          <button
-                            type="button"
-                            className="btn-ghost-sm"
-                            disabled={busyAction === 'explain'}
-                            onClick={() => void handleExplainReflection()}
-                          >
-                            {busyAction === 'explain' ? (
-                              <Loader2 className="spin" size={13} />
-                            ) : (
-                              <HelpCircle size={13} />
-                            )}
-                            {reflectionTurn.explanation
-                              ? reflectionTurn.showExplanation
-                                ? 'Ocultar explicación'
-                                : 'Ver explicación'
-                              : 'Explicar mi respuesta'}
-                          </button>
+                          {!reflectionTurn.isUnintelligibleAudio ? (
+                            <button
+                              type="button"
+                              className="btn-ghost-sm"
+                              disabled={busyAction === 'explain'}
+                              onClick={() => void handleExplainReflection()}
+                            >
+                              {busyAction === 'explain' ? (
+                                <Loader2 className="spin" size={13} />
+                              ) : (
+                                <HelpCircle size={13} />
+                              )}
+                              {reflectionTurn.explanation
+                                ? reflectionTurn.showExplanation
+                                  ? 'Ocultar explicación'
+                                  : 'Ver explicación'
+                                : 'Explicar mi respuesta'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-ghost-sm"
+                              disabled={busyAction !== null || recTarget !== null}
+                              onClick={() => {
+                                setReflectionTurn(null);
+                                void handleStartRec('reflection');
+                              }}
+                            >
+                              <Mic size={13} /> Reintentar voz
+                            </button>
+                          )}
                         </div>
                       </div>
+
+                      {reflectionTurn.correctedFullSentenceEn &&
+                      !reflectionTurn.isUnintelligibleAudio ? (
+                        <CorrectedSentencePracticeCard
+                          sentence={reflectionTurn.correctedFullSentenceEn}
+                          isSpeaking={playingId === 'refl:corrected'}
+                          disabled={busyAction !== null || recTarget !== null}
+                          onListen={() =>
+                            speakStoryLine(
+                              activeStory,
+                              'narrator',
+                              reflectionTurn.correctedFullSentenceEn!,
+                              'refl:corrected'
+                            )
+                          }
+                          onPracticeVoice={() => {
+                            setReflectionTurn(null);
+                            void handleStartRec('reflection');
+                          }}
+                        />
+                      ) : null}
 
                       {reflectionTurn.explanation &&
                       reflectionTurn.showExplanation ? (

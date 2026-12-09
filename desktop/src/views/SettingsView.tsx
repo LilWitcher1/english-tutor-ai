@@ -399,7 +399,7 @@ export function SettingsView({
       </div>
 
       <div className="card stack-sm">
-        <h3>Avatar expresivo 2D (0 €)</h3>
+        <h3>Avatar interactivo</h3>
         <label className="row-between small">
           <span>Mostrar avatar animado en el tutor</span>
           <input
@@ -440,6 +440,7 @@ export function SettingsView({
                   ['Guiño', 'playful', 'idle'],
                   ['Riendo', 'laughing', 'speaking'],
                   ['Orgulloso', 'proud', 'idle'],
+                  ['Hablando', 'encouraging', 'speaking'],
                   ['Pensando', 'thinking', 'thinking'],
                 ] as Array<[string, TutorEmotion, AvatarState]>
               ).map(([label, emo, st]) => (
@@ -525,16 +526,6 @@ export function SettingsView({
           />
         </label>
 
-        <label className="row-between small">
-          <span>Subtítulos por turno en prácticas de voz</span>
-          <input
-            type="checkbox"
-            checked={profile.subtitles_enabled}
-            onChange={(e) =>
-              void patchProfile({ subtitles_enabled: e.target.checked })
-            }
-          />
-        </label>
       </div>
 
       <div className="card stack-sm">

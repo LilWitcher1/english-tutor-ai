@@ -77,6 +77,10 @@ import {
   mergeUsedChunks,
   ROLEPLAY_MAX_TURNS,
 } from '../../src/domain/acquisitionHelpers';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+} from '../../src/domain/audioTurnHelpers';
 import type { CustomRoleplayDraftInput } from '../../src/domain/customRoleplay';
 import { validateCurriculum } from '../../src/domain/curriculumSchema';
 import { buildDailyPlan } from '../../src/domain/dailyPlanEngine';
@@ -529,12 +533,46 @@ export class DesktopBackendService {
       turnNumberInSession: params.turnNumberInSession,
     });
 
-    const finalUserText =
-      res.data.transcription_user?.trim() ||
-      params.text?.trim() ||
-      (params.audio
-        ? `🎤 Audio (${(params.audio.durationMs / 1000).toFixed(1)}s)`
-        : '');
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+
+    const finalUserText = isUnintelligible
+      ? NO_AUDIO_LABEL_ES
+      : res.data.transcription_user?.trim() ||
+        params.text?.trim() ||
+        (params.audio
+          ? `🎤 Audio (${(params.audio.durationMs / 1000).toFixed(1)}s)`
+          : '');
+
+    if (isUnintelligible) {
+      const bootstrap = await this.getBootstrapState();
+      return {
+        finalUserText,
+        audioUnintelligible: true,
+        response: res.data,
+        userHistoryEntry: null,
+        tutorHistoryEntry: null,
+        updatedUsedChunks: [...(params.usedChunks ?? [])],
+        newlyMatchedChunks: [],
+        newlyResolvedMistakeIds: [],
+        drillPassed: false,
+        progressOutcome: {
+          previousScore: unit.mastery_score,
+          newScore: unit.mastery_score,
+          challengeUnlocked: false,
+          masteredNow: false,
+          nextUnitId: null,
+          nextCefrLevel: profile.cefr_level,
+        },
+        roleplayMission: res.data.roleplay_mission ?? null,
+        keyTier: res.keyTier,
+        model: res.model,
+        bootstrap,
+      };
+    }
 
     await appendActiveTurn(this.db, {
       sessionUid: params.sessionUid,
@@ -839,6 +877,7 @@ export class DesktopBackendService {
   async evaluatePronunciationAudio(params: {
     unitId?: string | null;
     targetText: string;
+    patternFocusEs?: string;
     text?: string;
     audio?: {
       base64: string;
@@ -859,6 +898,7 @@ export class DesktopBackendService {
     const res = await gemini.evaluateShadowingAttempt({
       packet,
       targetPhrase: params.targetText,
+      patternFocusEs: params.patternFocusEs,
       text: params.text,
       audio: params.audio,
     });
@@ -1123,6 +1163,7 @@ export class DesktopBackendService {
     awardXp?: boolean;
   }): Promise<{
     finalUserText: string;
+    audioUnintelligible?: boolean;
     response: RoleplayTurnResponse;
     xpAwarded: number;
     keyTier: 'free' | 'paid';
@@ -1151,13 +1192,20 @@ export class DesktopBackendService {
       tutorAvatarStyle: profile.avatar_style,
     });
 
-    const finalUserText =
-      res.data.transcription_user.trim() ||
-      params.text?.trim() ||
-      '(Respuesta de voz)';
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+
+    const finalUserText = isUnintelligible
+      ? NO_AUDIO_LABEL_ES
+      : res.data.transcription_user.trim() ||
+        params.text?.trim() ||
+        '(Respuesta de voz)';
 
     let xpAwarded = 0;
-    if (res.data.mission_completed && params.awardXp !== false) {
+    if (!isUnintelligible && res.data.mission_completed && params.awardXp !== false) {
       xpAwarded = scenario.xpReward;
       await addXpAndUpdateStreak(this.db, xpAwarded);
     }
@@ -1165,6 +1213,7 @@ export class DesktopBackendService {
     const bootstrap = await this.getBootstrapState();
     return {
       finalUserText,
+      audioUnintelligible: isUnintelligible,
       response: res.data,
       xpAwarded,
       keyTier: res.keyTier,
@@ -1291,11 +1340,18 @@ export class DesktopBackendService {
       extraInstructions: profile.extra_tutor_instructions,
       tutorAvatarStyle: profile.avatar_style,
     });
-    const finalUserText =
-      res.data.transcription_user.trim() || params.text?.trim() || '(Audio)';
+    const isUnintelligible = isUnintelligibleAudioResponse({
+      sentAudio: Boolean(params.audio),
+      audioUnintelligible: res.data.audio_unintelligible,
+      transcriptionUser: res.data.transcription_user,
+    });
+    const finalUserText = isUnintelligible
+      ? NO_AUDIO_LABEL_ES
+      : res.data.transcription_user.trim() || params.text?.trim() || '(Audio)';
     const bootstrap = await this.getBootstrapState();
     return {
       finalUserText,
+      audioUnintelligible: isUnintelligible,
       response: res.data,
       keyTier: res.keyTier,
       model: res.model,

@@ -20,6 +20,10 @@ import {
   recordPronunciationAttempt,
 } from '../../src/db/repositories/pronunciationRepo';
 import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+} from '../../src/domain/audioTurnHelpers';
+import {
   buildPronunciationExercises,
   type PronunciationExercise,
 } from '../../src/domain/pronunciationEngine';
@@ -106,6 +110,7 @@ export default function MistakesScreen() {
   });
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [aiEval, setAiEval] = useState<ShadowingEvalResponse | null>(null);
+  const [attemptCount, setAttemptCount] = useState(0);
   const [busyPron, setBusyPron] = useState<null | 'eval' | 'save'>(null);
   const [pronStatusMsg, setPronStatusMsg] = useState<string | null>(null);
   const [pronErrorMsg, setPronErrorMsg] = useState<string | null>(null);
@@ -114,6 +119,7 @@ export default function MistakesScreen() {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
 
   const recorderRef = useRef(new ManualAudioRecorder());
+  const lastSavedClipKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (params.initialMode === 'pronunciation' || params.initialMode === 'srs') {
@@ -198,8 +204,24 @@ export default function MistakesScreen() {
   const resetAttempt = () => {
     setRecordedClip(null);
     setAiEval(null);
+    setAttemptCount(0);
+    lastSavedClipKeyRef.current = null;
     setPronStatusMsg(null);
     setPronErrorMsg(null);
+  };
+
+  const handleAdvanceExercise = () => {
+    if (exercises.length <= 1) {
+      resetAttempt();
+      return;
+    }
+    const idx = exercises.findIndex((e) => e.id === activeExercise?.id);
+    const next = exercises[(idx + 1) % exercises.length];
+    if (next) {
+      void stopTutorSpeech();
+      setSelectedExId(next.id);
+      resetAttempt();
+    }
   };
 
   const handleListenModel = (rate: number) => {
@@ -223,6 +245,104 @@ export default function MistakesScreen() {
     });
   };
 
+  const evaluateRecordedClipWithAi = async (clip: RecordedAudioClip) => {
+    if (!db || !profile || !activeExercise) return;
+    if (!envStatus.configured) {
+      setPronErrorMsg(
+        'Configura tu clave gratuita de Gemini en Ajustes para que la IA evalúe si tu pronunciación quedó bien o debes repetirla.'
+      );
+      return;
+    }
+
+    const clipKey = `${activeExercise.id}:${clip.durationMs}:${clip.base64.slice(0, 24)}`;
+    setBusyPron('eval');
+    setPronErrorMsg(null);
+    setPronStatusMsg(null);
+    try {
+      const packet = await buildContextPacketFromDb(db, {
+        practiceMode: 'shadowing',
+      });
+      const gemini = createGeminiService({
+        db,
+        defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
+      });
+      const res = await gemini.evaluateShadowingAttempt({
+        packet,
+        targetPhrase: activeExercise.targetText,
+        patternFocusEs: `${activeExercise.patternLabelEs}: ${activeExercise.guideEs}`,
+        audio: {
+          base64: clip.base64,
+          mimeType: clip.mimeType,
+          durationMs: clip.durationMs,
+        },
+      });
+
+      const isUnintelligible = isUnintelligibleAudioResponse({
+        sentAudio: true,
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      });
+      const approved = !isUnintelligible && res.data.passed === true;
+
+      setAttemptCount((c) => c + 1);
+      setAiEval(res.data);
+
+      if (isUnintelligible) {
+        setPronErrorMsg(
+          '🔇 No hay audio detectado. Repite la grabación hablando cerca del micrófono.'
+        );
+        await refresh();
+        return;
+      }
+
+      if (lastSavedClipKeyRef.current !== clipKey) {
+        lastSavedClipKeyRef.current = clipKey;
+        await recordPronunciationAttempt(db, {
+          mistakeId: activeExercise.mistakeId,
+          unitId: activeExercise.unitId,
+          targetText: activeExercise.targetText,
+          patternLabelEs: activeExercise.patternLabelEs,
+          passed: approved,
+          usedAiEval: true,
+          feedbackEs: approved
+            ? res.data.what_sounded_great
+            : res.data.retry_focus_es || res.data.pronunciation_tip || null,
+        });
+
+        let srsResolved = false;
+        if (approved && activeExercise.mistakeId) {
+          const updated = await recordMistakeSuccess(db, activeExercise.mistakeId);
+          srsResolved = Boolean(updated?.resolved);
+        }
+        if (approved) {
+          await addXpAndUpdateStreak(db, 5);
+        }
+
+        await refresh();
+        await loadAll();
+        if (approved) {
+          setPronStatusMsg(
+            srsResolved
+              ? '✅ ¡Error de pronunciación superado en SRS (+5 XP)!'
+              : '✅ ¡Pronunciación aprobada por la IA (+5 XP)!'
+          );
+        } else {
+          setPronStatusMsg(null);
+        }
+      }
+    } catch (err) {
+      setPronErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo obtener la evaluación de Gemini.'
+      );
+    } finally {
+      setBusyPron(null);
+    }
+  };
+
   const handleStopRecording = async () => {
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
@@ -232,12 +352,13 @@ export default function MistakesScreen() {
       const clip = await recorderRef.current.stopRecording();
       setRecordedClip(clip);
       setAiEval(null);
+      setIsRecording(false);
+      await evaluateRecordedClipWithAi(clip);
     } catch (err) {
+      setIsRecording(false);
       setPronErrorMsg(
         err instanceof Error ? err.message : 'Error guardando tu audio.'
       );
-    } finally {
-      setIsRecording(false);
     }
   };
 
@@ -270,6 +391,7 @@ export default function MistakesScreen() {
       setPlayingId(null);
       return;
     }
+    setPronErrorMsg(null);
     setPlayingId('self');
     try {
       await playUserRecordedBase64(
@@ -280,93 +402,21 @@ export default function MistakesScreen() {
         },
         {
           onDone: () => setPlayingId(null),
-          onError: () => setPlayingId(null),
+          onError: (err) => {
+            setPlayingId(null);
+            setPronErrorMsg(
+              err.message || 'No se pudo reproducir tu grabación.'
+            );
+          },
         }
       );
-    } catch {
-      setPlayingId(null);
-    }
-  };
-
-  const handleEvaluateWithAi = async () => {
-    if (!db || !profile || !activeExercise || !recordedClip || busyPron !== null) {
-      return;
-    }
-    setBusyPron('eval');
-    setPronErrorMsg(null);
-    setPronStatusMsg(null);
-    try {
-      const packet = await buildContextPacketFromDb(db, {
-        practiceMode: 'shadowing',
-      });
-      const gemini = createGeminiService({
-        db,
-        defaultModel: profile.preferred_model,
-        keyMode: profile.api_key_mode,
-        allowPaidTts: profile.allow_paid_tts,
-      });
-      const res = await gemini.evaluateShadowingAttempt({
-        packet,
-        targetPhrase: activeExercise.targetText,
-        audio: {
-          base64: recordedClip.base64,
-          mimeType: recordedClip.mimeType,
-          durationMs: recordedClip.durationMs,
-        },
-      });
-      setAiEval(res.data);
-      await refresh();
     } catch (err) {
+      setPlayingId(null);
       setPronErrorMsg(
         err instanceof Error
           ? err.message
-          : 'No se pudo obtener feedback orientativo de Gemini.'
+          : 'No se pudo reproducir tu grabación.'
       );
-    } finally {
-      setBusyPron(null);
-    }
-  };
-
-  const handleSavePractice = async (passed: boolean) => {
-    if (!db || !activeExercise || busyPron !== null) return;
-    setBusyPron('save');
-    setPronErrorMsg(null);
-    try {
-      await recordPronunciationAttempt(db, {
-        mistakeId: activeExercise.mistakeId,
-        unitId: activeExercise.unitId,
-        targetText: activeExercise.targetText,
-        patternLabelEs: activeExercise.patternLabelEs,
-        passed,
-        usedAiEval: Boolean(aiEval),
-        feedbackEs:
-          aiEval?.retry_focus_es ?? aiEval?.pronunciation_tip ?? null,
-      });
-
-      let srsResolved = false;
-      if (passed && activeExercise.mistakeId) {
-        const updated = await recordMistakeSuccess(db, activeExercise.mistakeId);
-        srsResolved = Boolean(updated?.resolved);
-      }
-      if (passed) {
-        await addXpAndUpdateStreak(db, 5);
-      }
-
-      await refresh();
-      await loadAll();
-      setPronStatusMsg(
-        srsResolved
-          ? '¡Error de pronunciación superado en SRS (+5 XP)!'
-          : passed
-            ? 'Práctica guardada como lograda (+5 XP).'
-            : 'Intento registrado. Repítelo cuando quieras.'
-      );
-    } catch (err) {
-      setPronErrorMsg(
-        err instanceof Error ? err.message : 'No se pudo guardar el progreso.'
-      );
-    } finally {
-      setBusyPron(null);
     }
   };
 
@@ -575,7 +625,7 @@ export default function MistakesScreen() {
               </View>
 
               <Text style={styles.srsMetaText}>
-                2. Repite en voz alta (solo se envía audio si pides feedback con IA):
+                2. Graba tu voz (la IA evalúa si quedó bien o si debes repetir):
               </Text>
               {isRecording ? (
                 <View style={styles.recBox}>
@@ -589,7 +639,7 @@ export default function MistakesScreen() {
                       style={styles.stopRecBtn}
                       onPress={() => void handleStopRecording()}
                     >
-                      <Text style={styles.drillBtnText}>Parar grabación</Text>
+                      <Text style={styles.drillBtnText}>Parar y evaluar con IA</Text>
                     </Pressable>
                     <Pressable
                       style={styles.secondaryBtn}
@@ -606,11 +656,16 @@ export default function MistakesScreen() {
                 <View style={styles.actionsWrap}>
                   <Pressable
                     style={styles.drillBtn}
+                    disabled={busyPron !== null}
                     onPress={() => void handleStartRecording()}
                   >
                     <Ionicons name="mic" size={16} color={colors.onAccent} />
                     <Text style={styles.drillBtnText}>
-                      {recordedClip ? 'Grabar otro intento' : 'Grabar mi voz'}
+                      {recordedClip
+                        ? aiEval && !aiEval.passed
+                          ? 'Repetir pronunciación'
+                          : 'Grabar otro intento'
+                        : 'Grabar mi voz'}
                     </Text>
                   </Pressable>
                   {recordedClip ? (
@@ -628,55 +683,105 @@ export default function MistakesScreen() {
                       </Text>
                     </Pressable>
                   ) : null}
-                  {recordedClip && envStatus.configured ? (
+                  {recordedClip && !aiEval && busyPron === null && envStatus.configured ? (
                     <Pressable
                       style={styles.secondaryBtn}
-                      disabled={busyPron !== null}
-                      onPress={() => void handleEvaluateWithAi()}
+                      onPress={() => void evaluateRecordedClipWithAi(recordedClip)}
                     >
-                      {busyPron === 'eval' ? (
-                        <ActivityIndicator size="small" color={colors.accentText} />
-                      ) : (
-                        <Ionicons
-                          name="sparkles-outline"
-                          size={15}
-                          color={colors.accentText}
-                        />
-                      )}
+                      <Ionicons
+                        name="sparkles-outline"
+                        size={15}
+                        color={colors.accentText}
+                      />
                       <Text style={styles.secondaryBtnText}>
-                        {busyPron === 'eval'
-                          ? 'Analizando...'
-                          : 'Feedback orientativo IA'}
+                        Reintentar evaluación IA
                       </Text>
                     </Pressable>
                   ) : null}
                 </View>
               )}
 
-              {aiEval ? (
+              {busyPron === 'eval' ? (
                 <View style={styles.aiFeedbackBox}>
                   <View style={styles.cardTopRow}>
-                    <Text style={styles.guideTitle}>
-                      Feedback cualitativo orientativo (IA)
-                    </Text>
-                    <Text
-                      style={
-                        aiEval.passed ? styles.right : styles.wrong
-                      }
-                    >
-                      {aiEval.passed ? 'Claro' : 'Repetir'}
+                    <ActivityIndicator size="small" color={colors.accentText} />
+                    <Text style={[styles.guideTitle, { flex: 1 }]}>
+                      La IA está escuchando y evaluando tu pronunciación...
                     </Text>
                   </View>
-                  <Text style={styles.srsMetaText}>
-                    Nota: es orientación cualitativa de Gemini, no una medición fonética exacta.
+                </View>
+              ) : null}
+
+              {aiEval ? (
+                <View
+                  style={[
+                    styles.aiFeedbackBox,
+                    {
+                      borderColor: aiEval.passed ? colors.success : colors.warning,
+                    },
+                  ]}
+                >
+                  <View style={styles.cardTopRow}>
+                    <Text style={styles.guideTitle}>
+                      Veredicto de la IA · Intento {Math.max(1, attemptCount)}
+                    </Text>
+                    <Text style={aiEval.passed ? styles.right : styles.wrong}>
+                      {aiEval.passed
+                        ? '✅ Aprobado por IA'
+                        : '🔁 Repite hasta que quede bien'}
+                    </Text>
+                  </View>
+                  <Text style={styles.native}>
+                    Escuchado:{' '}
+                    {aiEval.transcription_user?.trim()
+                      ? `“${aiEval.transcription_user}”`
+                      : NO_AUDIO_LABEL_ES}
                   </Text>
-                  {aiEval.transcription_user ? (
-                    <Text style={styles.native}>
-                      Escuchado: “{aiEval.transcription_user}”
+                  {aiEval.what_sounded_great?.trim() ? (
+                    <Text style={styles.right}>
+                      {aiEval.passed
+                        ? `Por qué quedó bien: ${aiEval.what_sounded_great}`
+                        : `Lo que ya sonó bien: ${aiEval.what_sounded_great}`}
                     </Text>
                   ) : null}
-                  <Text style={styles.right}>Bien: {aiEval.what_sounded_great}</Text>
-                  <Text style={styles.expl}>Ajusta: {aiEval.retry_focus_es}</Text>
+                  {!aiEval.passed && aiEval.retry_focus_es?.trim() ? (
+                    <Text style={styles.wrong}>
+                      Qué debes corregir al repetir: {aiEval.retry_focus_es}
+                    </Text>
+                  ) : aiEval.retry_focus_es?.trim() ? (
+                    <Text style={styles.expl}>
+                      Consejo extra: {aiEval.retry_focus_es}
+                    </Text>
+                  ) : null}
+                  {aiEval.pronunciation_tip?.trim() ? (
+                    <Text style={styles.expl}>
+                      Tip fonético: {aiEval.pronunciation_tip}
+                    </Text>
+                  ) : null}
+
+                  <View style={[styles.actionsWrap, { marginTop: 4 }]}>
+                    {aiEval.passed ? (
+                      <Pressable
+                        style={styles.drillBtn}
+                        onPress={handleAdvanceExercise}
+                      >
+                        <Text style={styles.drillBtnText}>
+                          Siguiente ejercicio →
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        style={styles.drillBtn}
+                        disabled={busyPron !== null}
+                        onPress={() => void handleStartRecording()}
+                      >
+                        <Ionicons name="mic" size={15} color={colors.onAccent} />
+                        <Text style={styles.drillBtnText}>
+                          Repetir hasta que quede bien
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
                 </View>
               ) : null}
 
@@ -686,26 +791,6 @@ export default function MistakesScreen() {
               {pronStatusMsg ? (
                 <Text style={styles.right}>{pronStatusMsg}</Text>
               ) : null}
-
-              <View style={styles.actionsWrap}>
-                <Pressable
-                  style={styles.drillBtn}
-                  disabled={busyPron !== null}
-                  onPress={() => void handleSavePractice(true)}
-                >
-                  <Text style={styles.drillBtnText}>Me salió claro (+5 XP)</Text>
-                </Pressable>
-                <Pressable
-                  style={styles.secondaryBtn}
-                  disabled={busyPron !== null}
-                  onPress={() => void handleSavePractice(false)}
-                >
-                  <Text style={styles.secondaryBtnText}>Seguir practicando</Text>
-                </Pressable>
-                <Pressable style={styles.secondaryBtn} onPress={resetAttempt}>
-                  <Text style={styles.secondaryBtnText}>Reintentar</Text>
-                </Pressable>
-              </View>
             </View>
           ) : null}
 

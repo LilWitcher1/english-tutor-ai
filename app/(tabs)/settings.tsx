@@ -754,21 +754,6 @@ export default function SettingsScreen() {
             />
           </View>
 
-          <View style={styles.switchRow}>
-            <View style={styles.switchTextWrap}>
-              <Text style={styles.switchLabel}>Subtítulos por turno</Text>
-              <Text style={styles.cardSubtitle}>
-                Muestra debajo del diálogo qué dijiste tú y qué respondió el tutor.
-              </Text>
-            </View>
-            <Switch
-              value={profile?.subtitles_enabled ?? true}
-              onValueChange={(val) =>
-                void applyPatch({ subtitles_enabled: val })
-              }
-              trackColor={{ false: colors.border, true: colors.accent }}
-            />
-          </View>
         </View>
 
         <View style={styles.card}>
@@ -804,9 +789,9 @@ export default function SettingsScreen() {
         <View style={styles.card}>
           <View style={styles.switchRow}>
             <View style={styles.switchTextWrap}>
-              <Text style={styles.cardTitle}>Avatar expresivo del tutor (2D · 0 €)</Text>
+              <Text style={styles.cardTitle}>Avatar interactivo</Text>
               <Text style={styles.cardSubtitle}>
-                Reacciones en vivo (escucha, pensamiento, habla) y humor natural sin consumo de vídeo.
+                Reacciones en vivo al escuchar, pensar y hablar con tu tutor.
               </Text>
             </View>
             <Switch

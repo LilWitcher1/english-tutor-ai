@@ -13,26 +13,32 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { AudioWaveform } from '../../src/components/AudioWaveform';
-import { ExplainAnswerPanel } from '../../src/components/ExplainAnswerPanel';
+import { AudioWaveform } from '../src/components/AudioWaveform';
+import { CorrectedSentencePracticeCard } from '../src/components/CorrectedSentencePracticeCard';
+import { ExplainAnswerPanel } from '../src/components/ExplainAnswerPanel';
 import {
   InteractiveBotText,
   InteractiveUserText,
-} from '../../src/components/InteractiveBubbleText';
-import { RoleplayCharacterIcon } from '../../src/components/RoleplayCharacterIcon';
-import { useDb } from '../../src/db/DbProvider';
-import { addXpAndUpdateStreak } from '../../src/db/repositories/profileRepo';
+} from '../src/components/InteractiveBubbleText';
+import { RoleplayCharacterIcon } from '../src/components/RoleplayCharacterIcon';
+import { useDb } from '../src/db/DbProvider';
+import { addXpAndUpdateStreak } from '../src/db/repositories/profileRepo';
 import {
   deleteStoryProgress,
   getStoryProgress,
   listStoryProgress,
   saveStoryProgress,
   type StoryProgressRecord,
-} from '../../src/db/repositories/storyProgressRepo';
+} from '../src/db/repositories/storyProgressRepo';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../src/domain/audioTurnHelpers';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
-} from '../../src/domain/interactiveText';
+} from '../src/domain/interactiveText';
 import {
   getStorySpeakerVoice,
   MINI_STORIES,
@@ -40,24 +46,24 @@ import {
   type MiniStory,
   type StoryCategory,
   type StoryMatchPair,
-} from '../../src/domain/miniStories';
+} from '../src/domain/miniStories';
 import type {
   ExplainAnswerResponse,
   TutorCorrection,
-} from '../../src/domain/tutorSchemas';
+} from '../src/domain/tutorSchemas';
 import {
   ManualAudioRecorder,
   type RecordedAudioClip,
   type RecordingProgressStatus,
-} from '../../src/services/audioService';
-import { createGeminiService } from '../../src/services/geminiService';
+} from '../src/services/audioService';
+import { createGeminiService } from '../src/services/geminiService';
 import {
   ALLOWED_SPEECH_RATES,
   playUserRecordedBase64,
   speakTutorText,
   stopTutorSpeech,
-} from '../../src/services/ttsService';
-import { useAppTheme, useThemedStyles, type ThemeColors } from '../../src/theme/colors';
+} from '../src/services/ttsService';
+import { useAppTheme, useThemedStyles, type ThemeColors } from '../src/theme/colors';
 
 const LEVEL_FILTERS: readonly ('ALL' | 'A1' | 'A2' | 'B1' | 'B2')[] = [
   'ALL',
@@ -91,6 +97,8 @@ interface StoryReflectionTurn {
   userAudio?: RecordedAudioClip;
   wordCorrections: WordCorrectionItem[];
   corrections: TutorCorrection[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   replyEn: string;
   replyEs: string;
   vocabHighlights: VocabHighlightItem[];
@@ -523,13 +531,34 @@ export default function StoriesScreen() {
         tutorAvatarStyle: profile.avatar_style,
       });
 
-      const finalUserText =
-        res.data.transcription_user.trim() || trimmed || '(Audio)';
+      const isUnintelligible = isUnintelligibleAudioResponse({
+        sentAudio: Boolean(audioClip),
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      });
+
+      const finalUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.data.transcription_user.trim() || trimmed || '(Audio)';
+
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible,
+        userText: finalUserText,
+        correctedFullSentenceEn: res.data.corrected_full_sentence_en,
+        hasErrors:
+          res.data.corrections.length > 0 || res.data.word_corrections.length > 0,
+        corrections: res.data.corrections,
+        wordCorrections: res.data.word_corrections,
+      });
+
       setReflectionTurn({
         userText: finalUserText,
         ...(audioClip ? { userAudio: audioClip } : {}),
-        wordCorrections: res.data.word_corrections,
-        corrections: res.data.corrections,
+        wordCorrections: isUnintelligible ? [] : res.data.word_corrections,
+        corrections: isUnintelligible ? [] : res.data.corrections,
+        correctedFullSentenceEn,
+        isUnintelligibleAudio: isUnintelligible,
         replyEn: res.data.reply_en,
         replyEs: res.data.reply_es,
         vocabHighlights: res.data.vocab_highlights,
@@ -653,7 +682,11 @@ export default function StoriesScreen() {
       <SafeAreaView style={styles.safeArea} edges={['top']}>
         <ScrollView contentContainerStyle={styles.catalogContent}>
           <Pressable
-            onPress={() => router.replace('/(tabs)/home')}
+            onPress={() =>
+              router.canGoBack()
+                ? router.back()
+                : router.replace('/(tabs)/home')
+            }
             style={{
               alignSelf: 'flex-start',
               flexDirection: 'row',
@@ -939,7 +972,7 @@ export default function StoriesScreen() {
                     onPress={async () => {
                       if (!db) return;
                       const { updateProfileSettings } = await import(
-                        '../../src/db/repositories/profileRepo'
+                        '../src/db/repositories/profileRepo'
                       );
                       await updateProfileSettings(db, { speech_rate: rate });
                       await refresh();
@@ -1496,19 +1529,6 @@ export default function StoriesScreen() {
                           </View>
                         ) : (
                           <View style={styles.reflInputRow}>
-                            <Pressable
-                              style={styles.micMiniBtn}
-                              disabled={
-                                busyAction !== null || recTarget !== null
-                              }
-                              onPress={() => void handleStartRec('reflection')}
-                            >
-                              <Ionicons
-                                name="mic"
-                                size={18}
-                                color={colors.onAccent}
-                              />
-                            </Pressable>
                             <TextInput
                               style={styles.textInput}
                               value={reflectionInput}
@@ -1550,6 +1570,19 @@ export default function StoriesScreen() {
                                 />
                               )}
                             </Pressable>
+                            <Pressable
+                              style={styles.micMiniBtn}
+                              disabled={
+                                busyAction !== null || recTarget !== null
+                              }
+                              onPress={() => void handleStartRec('reflection')}
+                            >
+                              <Ionicons
+                                name="mic"
+                                size={18}
+                                color={colors.onAccent}
+                              />
+                            </Pressable>
                           </View>
                         )
                       ) : (
@@ -1587,33 +1620,75 @@ export default function StoriesScreen() {
                                 </Pressable>
                               ) : null}
 
-                              <Pressable
-                                style={styles.bubbleBtn}
-                                disabled={busyAction === 'explain'}
-                                onPress={() => void handleExplainReflection()}
-                              >
-                                {busyAction === 'explain' ? (
-                                  <ActivityIndicator
-                                    size="small"
-                                    color={colors.accentText}
-                                  />
-                                ) : (
+                              {!reflectionTurn.isUnintelligibleAudio ? (
+                                <Pressable
+                                  style={styles.bubbleBtn}
+                                  disabled={busyAction === 'explain'}
+                                  onPress={() => void handleExplainReflection()}
+                                >
+                                  {busyAction === 'explain' ? (
+                                    <ActivityIndicator
+                                      size="small"
+                                      color={colors.accentText}
+                                    />
+                                  ) : (
+                                    <Ionicons
+                                      name="help-circle-outline"
+                                      size={14}
+                                      color={colors.accentText}
+                                    />
+                                  )}
+                                  <Text style={styles.bubbleBtnText}>
+                                    {reflectionTurn.explanation
+                                      ? reflectionTurn.showExplanation
+                                        ? 'Ocultar'
+                                        : 'Ver explicación'
+                                      : 'Explicar mi respuesta'}
+                                  </Text>
+                                </Pressable>
+                              ) : (
+                                <Pressable
+                                  style={styles.bubbleBtn}
+                                  disabled={busyAction !== null || recTarget !== null}
+                                  onPress={() => {
+                                    setReflectionTurn(null);
+                                    void handleStartRec('reflection');
+                                  }}
+                                >
                                   <Ionicons
-                                    name="help-circle-outline"
+                                    name="mic"
                                     size={14}
                                     color={colors.accentText}
                                   />
-                                )}
-                                <Text style={styles.bubbleBtnText}>
-                                  {reflectionTurn.explanation
-                                    ? reflectionTurn.showExplanation
-                                      ? 'Ocultar'
-                                      : 'Ver explicación'
-                                    : 'Explicar mi respuesta'}
-                                </Text>
-                              </Pressable>
+                                  <Text style={styles.bubbleBtnText}>
+                                    Reintentar voz
+                                  </Text>
+                                </Pressable>
+                              )}
                             </View>
                           </View>
+
+                          {reflectionTurn.correctedFullSentenceEn &&
+                          !reflectionTurn.isUnintelligibleAudio ? (
+                            <CorrectedSentencePracticeCard
+                              sentence={reflectionTurn.correctedFullSentenceEn}
+                              isSpeaking={playingId === 'refl:corrected'}
+                              isLoadingTts={loadingTtsId === 'refl:corrected'}
+                              disabled={busyAction !== null || recTarget !== null}
+                              onListen={() =>
+                                speakStoryLine(
+                                  activeStory,
+                                  'narrator',
+                                  reflectionTurn.correctedFullSentenceEn!,
+                                  'refl:corrected'
+                                )
+                              }
+                              onPracticeVoice={() => {
+                                setReflectionTurn(null);
+                                void handleStartRec('reflection');
+                              }}
+                            />
+                          ) : null}
 
                           {reflectionTurn.explanation &&
                           reflectionTurn.showExplanation ? (

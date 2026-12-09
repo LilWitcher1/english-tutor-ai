@@ -2,13 +2,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  type ImageSourcePropType,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { DailyPlanCard } from '../../src/components/DailyPlanCard';
@@ -46,18 +44,12 @@ import {
   ROLEPLAY_SCENARIOS,
   type RoleplayScenario,
 } from '../../src/domain/roleplayScenarios';
-import type { AvatarStyle, LearningGoal } from '../../src/domain/types';
+import type { LearningGoal } from '../../src/domain/types';
 import {
   useAppTheme,
   useThemedStyles,
   type ThemeColors,
 } from '../../src/theme/colors';
-
-const MINI_AVATAR: Record<AvatarStyle, ImageSourcePropType> = {
-  alex: require('../../assets/avatars/alex.png'),
-  maya: require('../../assets/avatars/maya.png'),
-  nova: require('../../assets/avatars/nova.png'),
-};
 
 export default function HomeScreen() {
   const { colors } = useAppTheme();
@@ -215,7 +207,7 @@ export default function HomeScreen() {
         return;
       case 'story':
         router.push({
-          pathname: '/(tabs)/stories',
+          pathname: '/stories',
           params: step.targetParams.storyId
             ? { storyId: step.targetParams.storyId, nonce }
             : undefined,
@@ -245,10 +237,12 @@ export default function HomeScreen() {
         {/* Top Greeting & Streak */}
         <View style={styles.topHeader}>
           <View style={styles.headerLeft}>
-            <Image
-              source={MINI_AVATAR[avatarStyle] ?? MINI_AVATAR.alex}
-              style={styles.miniAvatar}
-              accessibilityLabel={`Avatar ${avatarMeta.name}`}
+            <TutorAvatar
+              style={avatarStyle}
+              state="idle"
+              emotion="happy"
+              size="mini"
+              showMeta={false}
             />
             <View style={styles.flex1}>
               <Text style={styles.brandSubtitle}>English Tutor AI</Text>
@@ -287,7 +281,7 @@ export default function HomeScreen() {
         >
           <Pressable
             style={[styles.levelChip, styles.levelChipActive]}
-            onPress={() => router.push('/(tabs)/roadmap')}
+            onPress={() => router.push('/roadmap')}
           >
             <Ionicons name="compass" size={14} color={colors.onAccent} />
             <Text style={styles.levelChipTextActive}>
@@ -458,7 +452,7 @@ export default function HomeScreen() {
 
             <Pressable
               style={styles.modeCard}
-              onPress={() => router.push('/(tabs)/stories')}
+              onPress={() => router.push('/stories')}
             >
               <View
                 style={[
@@ -518,7 +512,7 @@ export default function HomeScreen() {
         {/* CEFR Roadmap Shortcut */}
         <Pressable
           style={styles.roadmapCard}
-          onPress={() => router.push('/(tabs)/roadmap')}
+          onPress={() => router.push('/roadmap')}
         >
           <View style={styles.resumeLeft}>
             <View

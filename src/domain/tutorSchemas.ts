@@ -29,7 +29,9 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
     'tutor_reply_en',
     'tutor_reply_es_hint',
     'transcription_user',
+    'audio_unintelligible',
     'has_errors',
+    'corrected_full_sentence_en',
     'corrections',
     'pronunciation_feedback',
     'pronunciation_tip',
@@ -63,12 +65,24 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
     transcription_user: {
       type: Type.STRING,
       description:
-        'Accurate verbatim transcription of what the student said in the audio or text input.',
+        'STRICT literal verbatim transcription of ONLY actually audible human speech in the audio (or the text typed). NEVER guess or copy an expected answer from prior turns; return "" when audio is silent, empty, or unintelligible.',
+    },
+    audio_unintelligible: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when an audio clip was sent and it is silent, empty, contains only noise/breathing, or has no intelligible human speech. False otherwise.',
     },
     has_errors: {
       type: Type.BOOLEAN,
       description:
         'True if grammar, vocabulary, or noticeable pronunciation errors were detected.',
+    },
+    corrected_full_sentence_en: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Whenever the student message is NOT 100% correct or natural (grammar, vocabulary, phrasing, OR pronunciation issue), return the COMPLETE natural corrected English sentence ready to listen and repeat right away. Return null ONLY when completely correct or when audio_unintelligible is true.',
     },
     corrections: {
       type: Type.ARRAY,
@@ -327,7 +341,13 @@ export const TutorTurnResponseZodSchema = z.object({
   tutor_reply_en: z.string().min(1),
   tutor_reply_es_hint: z.string(),
   transcription_user: z.string(),
+  audio_unintelligible: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
+    .optional(),
   has_errors: z.boolean(),
+  corrected_full_sentence_en: optionalNullableString.optional(),
   corrections: z
     .array(TutorCorrectionZodSchema)
     .transform((items) => items.slice(0, 2)),
@@ -451,6 +471,7 @@ export const SHADOWING_EVAL_RESPONSE_SCHEMA: Schema = {
   ],
   propertyOrdering: [
     'transcription_user',
+    'audio_unintelligible',
     'overall_score',
     'intonation_score',
     'rhythm_score',
@@ -461,20 +482,57 @@ export const SHADOWING_EVAL_RESPONSE_SCHEMA: Schema = {
     'passed',
   ],
   properties: {
-    transcription_user: { type: Type.STRING },
+    transcription_user: {
+      type: Type.STRING,
+      description:
+        'STRICT literal verbatim transcription of ONLY actually audible human speech. Return "" if silent or unintelligible; NEVER copy targetPhrase unless actually spoken.',
+    },
+    audio_unintelligible: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when an audio clip was sent and it is silent, empty, or unintelligible. False otherwise.',
+    },
     overall_score: { type: Type.INTEGER },
     intonation_score: { type: Type.INTEGER },
     rhythm_score: { type: Type.INTEGER },
-    pronunciation_tip: { type: Type.STRING, nullable: true },
-    connected_speech_tip: { type: Type.STRING, nullable: true },
-    what_sounded_great: { type: Type.STRING },
-    retry_focus_es: { type: Type.STRING },
-    passed: { type: Type.BOOLEAN },
+    pronunciation_tip: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Optional concrete phonetic/intonation tip in Spanish tailored to Spanish speakers; null if none.',
+    },
+    connected_speech_tip: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Optional connected-speech or linking note in Spanish; null if none.',
+    },
+    what_sounded_great: {
+      type: Type.STRING,
+      description:
+        'Clear explanation ALWAYS IN SPANISH of WHY the pronunciation passed (exact sounds, stress, rhythm, or linking that sounded good) or what part already worked well.',
+    },
+    retry_focus_es: {
+      type: Type.STRING,
+      description:
+        'Clear, actionable explanation ALWAYS IN SPANISH of what went wrong and what to fix before repeating (or a brief optional polish note / "" if passed).',
+    },
+    passed: {
+      type: Type.BOOLEAN,
+      description:
+        'True ONLY when the learner pronounced the target phrase and target phonetic pattern clearly and accurately enough to pass without Spanish-interference mistakes; false if they must repeat until it sounds right or if audio_unintelligible is true.',
+    },
   },
 };
 
 export const ShadowingEvalZodSchema = z.object({
   transcription_user: z.string(),
+  audio_unintelligible: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
+    .optional(),
   overall_score: z
     .number()
     .transform((n) => Math.max(0, Math.min(100, Math.round(n)))),
@@ -736,8 +794,10 @@ export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
     'bot_reply_en',
     'bot_reply_es_hint',
     'transcription_user',
+    'audio_unintelligible',
     'character_mood',
     'has_errors',
+    'corrected_full_sentence_en',
     'word_corrections',
     'corrections',
     'pronunciation_tip',
@@ -760,7 +820,14 @@ export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
     },
     transcription_user: {
       type: Type.STRING,
-      description: 'Exact verbatim transcript of what the learner said.',
+      description:
+        'STRICT literal verbatim transcript of ONLY actually audible human speech in the audio (or typed text). Return "" if audio is silent, empty, or unintelligible; NEVER invent expected answers.',
+    },
+    audio_unintelligible: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when an audio clip was sent and it is silent, empty, or unintelligible. False otherwise.',
     },
     character_mood: {
       type: Type.STRING,
@@ -768,6 +835,12 @@ export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
       enum: [...TUTOR_EMOTIONS],
     },
     has_errors: { type: Type.BOOLEAN },
+    corrected_full_sentence_en: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Whenever the student message is NOT 100% correct or natural (grammar, vocabulary, phrasing, OR pronunciation issue), return the COMPLETE natural corrected English sentence ready to listen and repeat right away. Return null ONLY when completely correct or when audio_unintelligible is true.',
+    },
     word_corrections: {
       type: Type.ARRAY,
       description:
@@ -861,11 +934,17 @@ export const RoleplayTurnResponseZodSchema = z.object({
   bot_reply_en: z.string().min(1),
   bot_reply_es_hint: z.string(),
   transcription_user: z.string(),
+  audio_unintelligible: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
+    .optional(),
   character_mood: z
     .enum(TUTOR_EMOTIONS)
     .nullish()
     .transform((v) => v ?? 'happy'),
   has_errors: z.boolean(),
+  corrected_full_sentence_en: optionalNullableString.optional(),
   word_corrections: z
     .array(WordCorrectionZodSchema)
     .transform((items) => items.slice(0, 5)),
@@ -973,8 +1052,10 @@ export const STORY_REFLECTION_RESPONSE_SCHEMA: Schema = {
   ],
   propertyOrdering: [
     'transcription_user',
+    'audio_unintelligible',
     'reply_en',
     'reply_es',
+    'corrected_full_sentence_en',
     'word_corrections',
     'corrections',
     'vocab_highlights',
@@ -983,7 +1064,13 @@ export const STORY_REFLECTION_RESPONSE_SCHEMA: Schema = {
     transcription_user: {
       type: Type.STRING,
       description:
-        'Exact transcription if the user sent audio, or empty string if text was provided.',
+        'STRICT literal verbatim transcription of ONLY actually audible human speech if audio was sent ("" when silent/unintelligible or when text was provided). NEVER invent words.',
+    },
+    audio_unintelligible: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when audio was sent and is silent, empty, or unintelligible. False otherwise.',
     },
     reply_en: {
       type: Type.STRING,
@@ -993,6 +1080,12 @@ export const STORY_REFLECTION_RESPONSE_SCHEMA: Schema = {
     reply_es: {
       type: Type.STRING,
       description: 'Complete faithful Spanish translation of reply_en.',
+    },
+    corrected_full_sentence_en: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Whenever the learner response is NOT 100% correct or natural (grammar, vocabulary, or pronunciation), return the COMPLETE natural corrected English sentence so they can listen and practice it right away. Null otherwise.',
     },
     word_corrections: {
       type: Type.ARRAY,
@@ -1061,8 +1154,14 @@ export const STORY_REFLECTION_RESPONSE_SCHEMA: Schema = {
 
 export const StoryReflectionResponseZodSchema = z.object({
   transcription_user: z.string(),
+  audio_unintelligible: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
+    .optional(),
   reply_en: z.string().min(1),
   reply_es: z.string(),
+  corrected_full_sentence_en: optionalNullableString.optional(),
   word_corrections: z
     .array(WordCorrectionZodSchema)
     .transform((items) => items.slice(0, 4)),

@@ -10,15 +10,15 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useDb } from '../../src/db/DbProvider';
-import { getAllUnits } from '../../src/db/repositories/curriculumRepo';
-import { NORMAL_MASTERY_CAP } from '../../src/domain/progressionEngine';
+import { useDb } from '../src/db/DbProvider';
+import { getAllUnits } from '../src/db/repositories/curriculumRepo';
+import { NORMAL_MASTERY_CAP } from '../src/domain/progressionEngine';
 import {
   CEFR_LEVELS,
   type CEFRLevel,
   type CurriculumUnit,
-} from '../../src/domain/types';
-import { useAppTheme, useThemedStyles, type ThemeColors } from '../../src/theme/colors';
+} from '../src/domain/types';
+import { useAppTheme, useThemedStyles, type ThemeColors } from '../src/theme/colors';
 
 interface RoadmapSection {
   title: string;
@@ -77,7 +77,11 @@ export default function RoadmapScreen() {
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.header}>
         <Pressable
-          onPress={() => router.replace('/(tabs)/home')}
+          onPress={() =>
+            router.canGoBack()
+              ? router.back()
+              : router.replace('/(tabs)/home')
+          }
           style={{
             alignSelf: 'flex-start',
             flexDirection: 'row',

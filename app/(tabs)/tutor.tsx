@@ -24,6 +24,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../../src/components/AudioWaveform';
 import { ChunksGoalBar } from '../../src/components/ChunksGoalBar';
+import { CorrectedSentencePracticeCard } from '../../src/components/CorrectedSentencePracticeCard';
 import { DailyPlanCard } from '../../src/components/DailyPlanCard';
 import { ExplainAnswerPanel } from '../../src/components/ExplainAnswerPanel';
 import { FeedbackCard } from '../../src/components/FeedbackCard';
@@ -33,7 +34,6 @@ import {
 } from '../../src/components/InteractiveBubbleText';
 import { MissionCard } from '../../src/components/MissionCard';
 import { SessionSummaryModal } from '../../src/components/SessionSummaryModal';
-import { TurnSubtitlesBar } from '../../src/components/TurnSubtitlesBar';
 import { TutorAvatar } from '../../src/components/TutorAvatar';
 import { useDb } from '../../src/db/DbProvider';
 import {
@@ -70,7 +70,17 @@ import {
   REVIEW_MAX_TURNS,
   ROLEPLAY_MAX_TURNS,
 } from '../../src/domain/acquisitionHelpers';
-import { resolveAvatarState } from '../../src/domain/avatarConfig';
+import {
+  getAvatarStyleMeta,
+  getOtherAvatarNames,
+  resolveAvatarState,
+} from '../../src/domain/avatarConfig';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+  resolveCorrectedFullSentence,
+} from '../../src/domain/audioTurnHelpers';
+import { enforceSpeakerIdentity } from '../../src/domain/identityGuard';
 import {
   buildDailyPlan,
   type DailyPlan,
@@ -92,6 +102,7 @@ import type {
 } from '../../src/domain/tutorSchemas';
 import type {
   ActionableSessionSummary,
+  AvatarStyle,
   ChatHistoryDaySummary,
   ChatHistoryEntry,
   CurriculumUnit,
@@ -141,6 +152,8 @@ interface ChatTurnItem {
   corrections: TutorCorrection[];
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
+  correctedFullSentenceEn?: string | null;
+  isUnintelligibleAudio?: boolean;
   explanation?: ExplainAnswerResponse;
   explanationOpen?: boolean;
   pronunciationTip: string | null;
@@ -195,13 +208,25 @@ function formatVoiceBadge(info: SpeakEngineInfo): string {
 
 function mapHistoryEntryToChatTurn(
   entry: ChatHistoryEntry,
-  revealedTextDefault: boolean
+  revealedTextDefault: boolean,
+  avatarStyle: AvatarStyle = 'alex'
 ): ChatTurnItem {
+  const avatarMeta = getAvatarStyleMeta(avatarStyle);
+  const otherNames = getOtherAvatarNames(avatarMeta.id);
+  const textEn =
+    entry.role === 'tutor'
+      ? enforceSpeakerIdentity(entry.text_en, avatarMeta.name, otherNames)
+      : entry.text_en;
+  const textEsHint =
+    entry.role === 'tutor' && entry.text_es_hint
+      ? enforceSpeakerIdentity(entry.text_es_hint, avatarMeta.name, otherNames)
+      : entry.text_es_hint ?? undefined;
+
   return {
     id: `hist-${entry.id}`,
     role: entry.role,
-    textEn: entry.text_en,
-    textEsHint: entry.text_es_hint ?? undefined,
+    textEn,
+    textEsHint,
     revealedText: entry.role === 'user' ? true : revealedTextDefault,
     revealedTranslation: false,
     corrections: parseHistoryCorrections(entry.corrections_json),
@@ -291,6 +316,7 @@ export default function TutorScreen() {
 
   // Manual recording state (NO VAD)
   const [captureMode, setCaptureMode] = useState<CaptureMode>('tap');
+  const [oneShotTapRec, setOneShotTapRec] = useState(false);
   const [recTarget, setRecTarget] = useState<RecordingTarget>(null);
   const [recStatus, setRecStatus] = useState<RecordingProgressStatus>({
     durationMs: 0,
@@ -686,14 +712,6 @@ export default function TutorScreen() {
   useEffect(() => {
     void refreshDailyPlan();
   }, [refreshDailyPlan, messages.length]);
-
-  const toggleSubtitles = useCallback(async () => {
-    if (!db || !profile) return;
-    await updateProfileSettings(db, {
-      subtitles_enabled: !(profile.subtitles_enabled ?? true),
-    });
-    await refresh();
-  }, [db, profile, refresh]);
 
   const handleToggleDailyStep = useCallback(
     async (stepId: string) => {
@@ -1111,7 +1129,11 @@ export default function TutorScreen() {
         ) {
           autoGreetAttemptedRef.current = true;
           const restored = entries.map((entry) =>
-            mapHistoryEntryToChatTurn(entry, !profile.audio_first_mode)
+            mapHistoryEntryToChatTurn(
+              entry,
+              !profile.audio_first_mode,
+              profile.avatar_style
+            )
           );
           setMessages(restored);
           for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -1332,10 +1354,29 @@ export default function TutorScreen() {
         turnNumberInSession: turnInWindow,
       });
 
-      const finalUserText =
-        res.data.transcription_user?.trim() ||
-        trimmed ||
-        `🎤 Audio (${(audioClip!.durationMs / 1000).toFixed(1)}s)`;
+      const isUnintelligible = isUnintelligibleAudioResponse({
+        sentAudio: Boolean(audioClip),
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      });
+
+      const finalUserText = isUnintelligible
+        ? NO_AUDIO_LABEL_ES
+        : res.data.transcription_user?.trim() ||
+          trimmed ||
+          `🎤 Audio (${(audioClip!.durationMs / 1000).toFixed(1)}s)`;
+
+      const correctedFullSentenceEn = resolveCorrectedFullSentence({
+        sentAudio: Boolean(audioClip),
+        isUnintelligible,
+        userText: finalUserText,
+        correctedFullSentenceEn: res.data.corrected_full_sentence_en,
+        hasErrors: res.data.has_errors,
+        corrections: res.data.corrections,
+        wordCorrections: res.data.word_corrections,
+        pronunciationTip: res.data.pronunciation_tip,
+        pronunciationFeedback: res.data.pronunciation_feedback,
+      });
 
       setMessages((prev) =>
         prev.map((m) =>
@@ -1343,12 +1384,39 @@ export default function TutorScreen() {
             ? {
                 ...m,
                 textEn: finalUserText,
-                wordCorrections: res.data.word_corrections,
-                corrections: res.data.corrections,
+                wordCorrections: isUnintelligible ? [] : res.data.word_corrections,
+                corrections: isUnintelligible ? [] : res.data.corrections,
+                correctedFullSentenceEn,
+                isUnintelligibleAudio: isUnintelligible,
               }
             : m
         )
       );
+
+      if (isUnintelligible) {
+        const retryReply: ChatTurnItem = {
+          id: makeUid('tut'),
+          role: 'tutor',
+          textEn: res.data.tutor_reply_en,
+          textEsHint: res.data.tutor_reply_es_hint,
+          revealedText: true,
+          revealedTranslation: false,
+          corrections: [],
+          vocabHighlights: res.data.vocab_highlights,
+          pronunciationTip: null,
+          ukDifference: null,
+          connectedSpeechTip: null,
+          turn8MiniSummary: null,
+        };
+        setMessages((prev) => [...prev, retryReply]);
+        setTutorEmotion('encouraging');
+        setStatusBanner(
+          'No se detectó voz en el audio. Graba de nuevo hablando cerca del micrófono.'
+        );
+        speakMessage(res.data.tutor_reply_en, undefined, retryReply.id);
+        await refresh();
+        return;
+      }
 
       await appendActiveTurn(db, {
         sessionUid,
@@ -1590,6 +1658,7 @@ export default function TutorScreen() {
       try {
         const clip = await recorderRef.current.stopRecording();
         setRecTarget(null);
+        setOneShotTapRec(false);
         if (target === 'shadowing') {
           await handleEvaluateShadowing(clip);
         } else {
@@ -1597,6 +1666,7 @@ export default function TutorScreen() {
         }
       } catch (err) {
         setRecTarget(null);
+        setOneShotTapRec(false);
         setErrorBanner(
           err instanceof Error
             ? err.message
@@ -1610,11 +1680,13 @@ export default function TutorScreen() {
 
   const handleStartRecording = async (
     target: 'chat' | 'shadowing',
-    fromHold = false
+    fromHold = false,
+    options?: { oneShotTap?: boolean }
   ) => {
     if (busy || recTarget !== null || isRequestingPermissionRef.current) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
+    setOneShotTapRec(Boolean(options?.oneShotTap));
     isRequestingPermissionRef.current = true;
     try {
       await recorderRef.current.startRecording({
@@ -1627,12 +1699,14 @@ export default function TutorScreen() {
       if (fromHold && !holdPressedRef.current) {
         await recorderRef.current.cancelRecording();
         setRecTarget(null);
+        setOneShotTapRec(false);
         return;
       }
       setRecTarget(target);
     } catch (err) {
       holdPressedRef.current = false;
       setRecTarget(null);
+      setOneShotTapRec(false);
       setErrorBanner(
         err instanceof Error
           ? err.message
@@ -1645,6 +1719,7 @@ export default function TutorScreen() {
 
   const handleCancelRecording = async () => {
     holdPressedRef.current = false;
+    setOneShotTapRec(false);
     await recorderRef.current.cancelRecording();
     setRecTarget(null);
   };
@@ -1847,7 +1922,7 @@ export default function TutorScreen() {
         return;
       case 'story':
         router.push({
-          pathname: '/(tabs)/stories',
+          pathname: '/stories',
           params: step.targetParams.storyId
             ? { storyId: step.targetParams.storyId, nonce }
             : undefined,
@@ -1954,24 +2029,6 @@ export default function TutorScreen() {
               )}
             </Pressable>
 
-            <Pressable
-              style={[
-                styles.subtChipBtn,
-                (profile?.subtitles_enabled ?? true) && styles.subtChipBtnActive,
-              ]}
-              onPress={() => void toggleSubtitles()}
-              accessibilityLabel="Activar o desactivar subtítulos"
-            >
-              <Text
-                style={[
-                  styles.subtChipText,
-                  (profile?.subtitles_enabled ?? true) &&
-                    styles.subtChipTextActive,
-                ]}
-              >
-                Subt. {(profile?.subtitles_enabled ?? true) ? 'ON' : 'OFF'}
-              </Text>
-            </Pressable>
 
             <Pressable
               style={[
@@ -2413,65 +2470,69 @@ export default function TutorScreen() {
                       </Pressable>
                     ) : null}
 
-                    <Pressable
-                      style={[
-                        styles.bubbleBtn,
-                        loadingTtsId !== null &&
-                          loadingTtsId !== `${msg.id}:tts` &&
-                          styles.sendBtnDisabled,
-                      ]}
-                      disabled={
-                        loadingTtsId !== null &&
-                        loadingTtsId !== `${msg.id}:tts`
-                      }
-                      onPress={() =>
-                        speakMessage(msg.textEn, undefined, `${msg.id}:tts`)
-                      }
-                    >
-                      {loadingTtsId === `${msg.id}:tts` ? (
-                        <ActivityIndicator size="small" color={colors.accentText} />
-                      ) : (
-                        <Ionicons
-                          name={
-                            playingTtsId === `${msg.id}:tts`
-                              ? 'stop-circle-outline'
-                              : 'volume-medium-outline'
+                    {!msg.isUnintelligibleAudio ? (
+                      <>
+                        <Pressable
+                          style={[
+                            styles.bubbleBtn,
+                            loadingTtsId !== null &&
+                              loadingTtsId !== `${msg.id}:tts` &&
+                              styles.sendBtnDisabled,
+                          ]}
+                          disabled={
+                            loadingTtsId !== null &&
+                            loadingTtsId !== `${msg.id}:tts`
                           }
-                          size={14}
-                          color={colors.accentText}
-                        />
-                      )}
-                      <Text style={styles.bubbleBtnText}>
-                        {loadingTtsId === `${msg.id}:tts`
-                          ? 'Cargando...'
-                          : playingTtsId === `${msg.id}:tts`
-                            ? 'Detener'
-                            : 'Escuchar ejemplo'}
-                      </Text>
-                    </Pressable>
+                          onPress={() =>
+                            speakMessage(msg.textEn, undefined, `${msg.id}:tts`)
+                          }
+                        >
+                          {loadingTtsId === `${msg.id}:tts` ? (
+                            <ActivityIndicator size="small" color={colors.accentText} />
+                          ) : (
+                            <Ionicons
+                              name={
+                                playingTtsId === `${msg.id}:tts`
+                                  ? 'stop-circle-outline'
+                                  : 'volume-medium-outline'
+                              }
+                              size={14}
+                              color={colors.accentText}
+                            />
+                          )}
+                          <Text style={styles.bubbleBtnText}>
+                            {loadingTtsId === `${msg.id}:tts`
+                              ? 'Cargando...'
+                              : playingTtsId === `${msg.id}:tts`
+                                ? 'Detener'
+                                : 'Escuchar ejemplo'}
+                          </Text>
+                        </Pressable>
 
-                    <Pressable
-                      style={styles.bubbleBtn}
-                      disabled={busy}
-                      onPress={() => void handleExplainAnswer(idx)}
-                    >
-                      {activeAction === 'explain' ? (
-                        <ActivityIndicator size="small" color={colors.accentText} />
-                      ) : (
-                        <Ionicons
-                          name="help-circle-outline"
-                          size={14}
-                          color={colors.accentText}
-                        />
-                      )}
-                      <Text style={styles.bubbleBtnText}>
-                        {msg.explanation
-                          ? msg.explanationOpen
-                            ? 'Ocultar explicación'
-                            : 'Ver explicación'
-                          : 'Explicar mi respuesta'}
-                      </Text>
-                    </Pressable>
+                        <Pressable
+                          style={styles.bubbleBtn}
+                          disabled={busy}
+                          onPress={() => void handleExplainAnswer(idx)}
+                        >
+                          {activeAction === 'explain' ? (
+                            <ActivityIndicator size="small" color={colors.accentText} />
+                          ) : (
+                            <Ionicons
+                              name="help-circle-outline"
+                              size={14}
+                              color={colors.accentText}
+                            />
+                          )}
+                          <Text style={styles.bubbleBtnText}>
+                            {msg.explanation
+                              ? msg.explanationOpen
+                                ? 'Ocultar explicación'
+                                : 'Ver explicación'
+                              : 'Explicar mi respuesta'}
+                          </Text>
+                        </Pressable>
+                      </>
+                    ) : null}
                   </View>
                 ) : null}
 
@@ -2547,6 +2608,27 @@ export default function TutorScreen() {
                   </View>
                 ) : null}
               </View>
+
+              {msg.role === 'user' &&
+              msg.correctedFullSentenceEn &&
+              !msg.isUnintelligibleAudio ? (
+                <CorrectedSentencePracticeCard
+                  sentence={msg.correctedFullSentenceEn}
+                  isSpeaking={playingTtsId === `${msg.id}:corrected`}
+                  isLoadingTts={loadingTtsId === `${msg.id}:corrected`}
+                  disabled={busy || recTarget !== null}
+                  onListen={() =>
+                    speakMessage(
+                      msg.correctedFullSentenceEn!,
+                      undefined,
+                      `${msg.id}:corrected`
+                    )
+                  }
+                  onPracticeVoice={() =>
+                    void handleStartRecording('chat', false, { oneShotTap: true })
+                  }
+                />
+              ) : null}
 
               {msg.role === 'user' && msg.explanation && msg.explanationOpen ? (
                 <ExplainAnswerPanel
@@ -2666,24 +2748,11 @@ export default function TutorScreen() {
             </Pressable>
           </View>
 
-          <TurnSubtitlesBar
-            enabled={profile?.subtitles_enabled ?? true}
-            speakerLabel={profile?.avatar_style === 'maya' ? 'Maya' : 'Alex'}
-            tutorLabel={profile?.avatar_style === 'maya' ? 'Maya' : 'Alex'}
-            lastUserText={lastUserMessage?.textEn ?? null}
-            lastBotText={lastTutorMessage?.textEn ?? null}
-            lastBotTranslationEs={lastTutorMessage?.textEsHint ?? null}
-            isRecording={recTarget === 'chat'}
-            isTranscribing={activeAction === 'send'}
-            isBotSpeaking={isTutorSpeaking}
-            onToggleEnabled={() => void toggleSubtitles()}
-          />
-
           <Text style={styles.pttPrivacyHint}>
             Micro inactivo salvo al pulsar; tu audio se envía solo a Gemini al soltar.
           </Text>
 
-          {recTarget === 'chat' && captureMode === 'tap' ? (
+          {recTarget === 'chat' && (captureMode === 'tap' || oneShotTapRec) ? (
             <View style={styles.recordingFooter}>
               <View style={styles.recordingStatusRow}>
                 <Animated.View
@@ -2743,6 +2812,48 @@ export default function TutorScreen() {
               ) : null}
 
               <View style={styles.inputRow}>
+                <TextInput
+                  style={styles.textInput}
+                  value={inputText}
+                  onChangeText={setInputText}
+                  placeholder="O escribe en inglés..."
+                  placeholderTextColor={colors.textMuted}
+                  editable={!busy && recTarget === null}
+                  onSubmitEditing={() => void handleSendTurn()}
+                />
+
+                <Pressable
+                  style={[
+                    styles.sendBtn,
+                    !inputText.trim() || busy || recTarget !== null
+                      ? styles.sendBtnIdle
+                      : styles.sendBtnActive,
+                  ]}
+                  disabled={!inputText.trim() || busy || recTarget !== null}
+                  onPress={() => void handleSendTurn()}
+                >
+                  {busy ? (
+                    <ActivityIndicator size="small" color={colors.onAccent} />
+                  ) : (
+                    <Ionicons
+                      name="send"
+                      size={17}
+                      color={
+                        inputText.trim() ? colors.onAccent : colors.textMuted
+                      }
+                    />
+                  )}
+                </Pressable>
+
+                {recTarget === 'chat' && captureMode === 'hold' ? (
+                  <Pressable
+                    style={styles.cancelRecBtn}
+                    onPress={() => void handleCancelRecording()}
+                  >
+                    <Text style={styles.cancelRecText}>Cancelar</Text>
+                  </Pressable>
+                ) : null}
+
                 {captureMode === 'hold' ? (
                   <Pressable
                     style={[
@@ -2778,48 +2889,6 @@ export default function TutorScreen() {
                     <Ionicons name="mic" size={22} color={colors.onAccent} />
                   </Pressable>
                 )}
-
-                {recTarget === 'chat' && captureMode === 'hold' ? (
-                  <Pressable
-                    style={styles.cancelRecBtn}
-                    onPress={() => void handleCancelRecording()}
-                  >
-                    <Text style={styles.cancelRecText}>Cancelar</Text>
-                  </Pressable>
-                ) : null}
-
-                <TextInput
-                  style={styles.textInput}
-                  value={inputText}
-                  onChangeText={setInputText}
-                  placeholder="O escribe en inglés..."
-                  placeholderTextColor={colors.textMuted}
-                  editable={!busy && recTarget === null}
-                  onSubmitEditing={() => void handleSendTurn()}
-                />
-
-                <Pressable
-                  style={[
-                    styles.sendBtn,
-                    !inputText.trim() || busy || recTarget !== null
-                      ? styles.sendBtnIdle
-                      : styles.sendBtnActive,
-                  ]}
-                  disabled={!inputText.trim() || busy || recTarget !== null}
-                  onPress={() => void handleSendTurn()}
-                >
-                  {busy ? (
-                    <ActivityIndicator size="small" color={colors.onAccent} />
-                  ) : (
-                    <Ionicons
-                      name="send"
-                      size={17}
-                      color={
-                        inputText.trim() ? colors.onAccent : colors.textMuted
-                      }
-                    />
-                  )}
-                </Pressable>
               </View>
             </>
           )}
@@ -3887,26 +3956,6 @@ const createStyles = (colors: ThemeColors) =>
     fontSize: 11,
     fontWeight: '700',
     marginBottom: 4,
-  },
-  subtChipBtn: {
-    backgroundColor: colors.surface2,
-    borderColor: colors.borderButton,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  subtChipBtnActive: {
-    backgroundColor: colors.accentSoft,
-    borderColor: colors.accent,
-  },
-  subtChipText: {
-    color: colors.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  subtChipTextActive: {
-    color: colors.accentText,
   },
   pttPrivacyHint: {
     color: colors.textMuted,

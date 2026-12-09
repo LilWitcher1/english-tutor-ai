@@ -2,13 +2,16 @@ import {
   CheckCircle2,
   Loader2,
   Mic,
-  RefreshCw,
   Sparkles,
   Square,
   Volume2,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  isUnintelligibleAudioResponse,
+  NO_AUDIO_LABEL_ES,
+} from '../../../src/domain/audioTurnHelpers';
 import type { PronunciationExercise } from '../../../src/domain/pronunciationEngine';
 import type { ShadowingEvalResponse } from '../../../src/domain/tutorSchemas';
 import type {
@@ -70,11 +73,13 @@ export function MistakesView({
   });
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [aiEval, setAiEval] = useState<ShadowingEvalResponse | null>(null);
+  const [attemptCount, setAttemptCount] = useState(0);
   const [busyPron, setBusyPron] = useState<null | 'eval' | 'save'>(null);
   const [pronStatusMsg, setPronStatusMsg] = useState<string | null>(null);
   const [pronErrorMsg, setPronErrorMsg] = useState<string | null>(null);
 
   const recorderRef = useRef(new DesktopAudioRecorder());
+  const lastSavedClipKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (initialMode) {
@@ -122,6 +127,8 @@ export function MistakesView({
   const resetAttempt = () => {
     setRecordedClip(null);
     setAiEval(null);
+    setAttemptCount(0);
+    lastSavedClipKeyRef.current = null;
     setPronStatusMsg(null);
     setPronErrorMsg(null);
   };
@@ -130,6 +137,18 @@ export function MistakesView({
     void stopTutorSpeech();
     setSelectedExId(id);
     resetAttempt();
+  };
+
+  const handleAdvanceExercise = () => {
+    if (exercises.length <= 1) {
+      resetAttempt();
+      return;
+    }
+    const idx = exercises.findIndex((e) => e.id === activeExercise?.id);
+    const next = exercises[(idx + 1) % exercises.length];
+    if (next) {
+      handleSelectExercise(next.id);
+    }
   };
 
   const handleListenModel = (rate: number) => {
@@ -175,6 +194,80 @@ export function MistakesView({
     }
   };
 
+  const evaluateClipWithAi = async (clip: DesktopRecordedClip) => {
+    if (!activeExercise) return;
+    if (!envStatus.configured) {
+      setPronErrorMsg(
+        'Configura tu clave gratuita de Gemini en Ajustes para que la IA decida si tu pronunciación quedó bien o debes repetirla.'
+      );
+      return;
+    }
+    const clipKey = `${activeExercise.id}:${clip.durationMs}:${clip.base64.slice(0, 24)}`;
+    setBusyPron('eval');
+    setPronErrorMsg(null);
+    setPronStatusMsg(null);
+    try {
+      const res = await window.tutorApi.evaluatePronunciationAudio({
+        unitId: activeExercise.unitId,
+        targetText: activeExercise.targetText,
+        patternFocusEs: `${activeExercise.patternLabelEs}: ${activeExercise.guideEs}`,
+        audio: clip,
+      });
+
+      const isUnintelligible = isUnintelligibleAudioResponse({
+        sentAudio: true,
+        audioUnintelligible: res.data.audio_unintelligible,
+        transcriptionUser: res.data.transcription_user,
+      });
+      const approved = !isUnintelligible && res.data.passed === true;
+
+      setAttemptCount((c) => c + 1);
+      setAiEval(res.data);
+
+      if (isUnintelligible) {
+        onBootstrapChange(res.bootstrap);
+        setPronErrorMsg(
+          '🔇 No hay audio detectado. Repite la grabación hablando cerca del micrófono.'
+        );
+        return;
+      }
+
+      if (lastSavedClipKeyRef.current !== clipKey) {
+        lastSavedClipKeyRef.current = clipKey;
+        const saved = await window.tutorApi.recordPronunciationPractice({
+          mistakeId: activeExercise.mistakeId,
+          unitId: activeExercise.unitId,
+          targetText: activeExercise.targetText,
+          patternLabelEs: activeExercise.patternLabelEs,
+          passed: approved,
+          usedAiEval: true,
+          feedbackEs: approved
+            ? res.data.what_sounded_great
+            : res.data.retry_focus_es || res.data.pronunciation_tip || null,
+        });
+        onBootstrapChange(saved.bootstrap);
+        await reloadData();
+        if (approved) {
+          setPronStatusMsg(
+            saved.srsResolved
+              ? '✅ ¡Error de pronunciación superado en SRS (+5 XP)!'
+              : '✅ ¡Pronunciación aprobada por la IA (+5 XP)!'
+          );
+        }
+      } else {
+        onBootstrapChange(res.bootstrap);
+      }
+    } catch (err) {
+      setPronErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo obtener la evaluación de Gemini.'
+      );
+    } finally {
+      setBusyPron(null);
+    }
+  };
+
   const handleStopRecord = async () => {
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
@@ -184,12 +277,13 @@ export function MistakesView({
       const clip = await recorderRef.current.stopRecording();
       setRecordedClip(clip);
       setAiEval(null);
+      setIsRecording(false);
+      await evaluateClipWithAi(clip);
     } catch (err) {
+      setIsRecording(false);
       setPronErrorMsg(
         err instanceof Error ? err.message : 'Error al guardar tu voz.'
       );
-    } finally {
-      setIsRecording(false);
     }
   };
 
@@ -200,74 +294,22 @@ export function MistakesView({
       setPlayingId(null);
       return;
     }
+    setPronErrorMsg(null);
     setPlayingId('self');
     try {
       await playRecordedAudioClip(recordedClip, {
         rate: 1.0,
         onDone: () => setPlayingId(null),
-        onError: () => setPlayingId(null),
+        onError: (err) => {
+          setPlayingId(null);
+          setPronErrorMsg(err.message || 'No se pudo reproducir tu grabación.');
+        },
       });
-    } catch {
+    } catch (err) {
       setPlayingId(null);
-    }
-  };
-
-  const handleEvaluateWithAi = async () => {
-    if (!activeExercise || !recordedClip || busyPron !== null) return;
-    setBusyPron('eval');
-    setPronErrorMsg(null);
-    setPronStatusMsg(null);
-    try {
-      const res = await window.tutorApi.evaluatePronunciationAudio({
-        unitId: activeExercise.unitId,
-        targetText: activeExercise.targetText,
-        audio: recordedClip,
-      });
-      setAiEval(res.data);
-      onBootstrapChange(res.bootstrap);
-    } catch (err) {
       setPronErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'No se pudo obtener feedback orientativo de Gemini.'
+        err instanceof Error ? err.message : 'No se pudo reproducir tu grabación.'
       );
-    } finally {
-      setBusyPron(null);
-    }
-  };
-
-  const handleSavePractice = async (passed: boolean) => {
-    if (!activeExercise || busyPron !== null) return;
-    setBusyPron('save');
-    setPronErrorMsg(null);
-    try {
-      const res = await window.tutorApi.recordPronunciationPractice({
-        mistakeId: activeExercise.mistakeId,
-        unitId: activeExercise.unitId,
-        targetText: activeExercise.targetText,
-        patternLabelEs: activeExercise.patternLabelEs,
-        passed,
-        usedAiEval: Boolean(aiEval),
-        feedbackEs:
-          aiEval?.retry_focus_es ??
-          aiEval?.pronunciation_tip ??
-          null,
-      });
-      onBootstrapChange(res.bootstrap);
-      await reloadData();
-      setPronStatusMsg(
-        res.srsResolved
-          ? '¡Error de pronunciación superado en SRS (+5 XP)!'
-          : passed
-            ? 'Práctica registrada como lograda (+5 XP).'
-            : 'Intento guardado. Vuelve a escucharlo y reintenta cuando quieras.'
-      );
-    } catch (err) {
-      setPronErrorMsg(
-        err instanceof Error ? err.message : 'No se pudo guardar el progreso.'
-      );
-    } finally {
-      setBusyPron(null);
     }
   };
 
@@ -389,7 +431,7 @@ export function MistakesView({
 
               <div className="stack-xs">
                 <div className="tiny muted">
-                  2. Repite en voz alta (grabación manual; solo se envía audio si pides feedback con IA):
+                  2. Graba tu voz (la IA evalúa y decide si quedó bien o si toca repetir):
                 </div>
                 {isRecording ? (
                   <div className="recording-bar row-between gap-sm">
@@ -405,7 +447,7 @@ export function MistakesView({
                         className="btn btn-danger"
                         onClick={() => void handleStopRecord()}
                       >
-                        <Square size={14} /> Parar grabación
+                        <Square size={14} /> Parar y evaluar con IA
                       </button>
                       <button
                         type="button"
@@ -424,10 +466,15 @@ export function MistakesView({
                     <button
                       type="button"
                       className="btn btn-mic-hero"
+                      disabled={busyPron !== null}
                       onClick={() => void handleStartRecord()}
                     >
                       <Mic size={16} />{' '}
-                      {recordedClip ? 'Grabar otro intento' : 'Grabar mi voz'}
+                      {recordedClip
+                        ? aiEval && !aiEval.passed
+                          ? 'Repetir pronunciación'
+                          : 'Grabar otro intento'
+                        : 'Grabar mi voz'}
                     </button>
 
                     {recordedClip ? (
@@ -441,59 +488,100 @@ export function MistakesView({
                       </button>
                     ) : null}
 
-                    {recordedClip && envStatus.configured ? (
+                    {recordedClip && !aiEval && busyPron === null && envStatus.configured ? (
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={busyPron !== null}
-                        onClick={() => void handleEvaluateWithAi()}
+                        onClick={() => void evaluateClipWithAi(recordedClip)}
                       >
-                        {busyPron === 'eval' ? (
-                          <Loader2 className="spin" size={14} />
-                        ) : (
-                          <Sparkles size={14} />
-                        )}
-                        {busyPron === 'eval'
-                          ? 'Analizando audio...'
-                          : 'Feedback orientativo con IA'}
+                        <Sparkles size={14} /> Reintentar evaluación IA
                       </button>
                     ) : null}
                   </div>
                 )}
               </div>
 
+              {busyPron === 'eval' ? (
+                <div className="card row gap-sm" style={{ background: 'var(--bg)' }}>
+                  <Loader2 className="spin" size={16} color="var(--accent-text)" />
+                  <span className="small">
+                    La IA está escuchando y evaluando tu pronunciación...
+                  </span>
+                </div>
+              ) : null}
+
               {aiEval ? (
-                <div className="card stack-xs" style={{ background: 'var(--bg)' }}>
+                <div
+                  className="card stack-xs"
+                  style={{
+                    background: 'var(--bg)',
+                    borderColor: aiEval.passed ? 'var(--success)' : 'var(--warning)',
+                  }}
+                >
                   <div className="row-between">
                     <strong className="small">
-                      Feedback cualitativo orientativo (IA)
+                      Veredicto de la IA · Intento {Math.max(1, attemptCount)}
                     </strong>
                     <span
                       className={`badge ${
                         aiEval.passed ? 'badge-ok' : 'badge-warn'
                       }`}
                     >
-                      {aiEval.passed ? 'Claro y comprensible' : 'Conviene repetir'}
+                      {aiEval.passed
+                        ? '✅ Aprobado por la IA'
+                        : '🔁 Repite hasta que quede bien'}
                     </span>
                   </div>
-                  <div className="tiny muted">
-                    Nota: es una orientación cualitativa de Gemini sobre tu audio, no una medición fonética de laboratorio.
+                  <div className="small">
+                    <strong>Escuchado:</strong>{' '}
+                    {aiEval.transcription_user?.trim()
+                      ? `“${aiEval.transcription_user}”`
+                      : NO_AUDIO_LABEL_ES}
                   </div>
-                  {aiEval.transcription_user ? (
-                    <div className="small">
-                      <strong>Lo que se escuchó:</strong> “{aiEval.transcription_user}”
+                  {aiEval.what_sounded_great?.trim() ? (
+                    <div className="small" style={{ color: 'var(--success)' }}>
+                      <strong>
+                        {aiEval.passed ? 'Por qué quedó bien:' : 'Lo que ya sonó bien:'}
+                      </strong>{' '}
+                      {aiEval.what_sounded_great}
                     </div>
                   ) : null}
-                  <div className="small" style={{ color: 'var(--success)' }}>
-                    <strong>Bien:</strong> {aiEval.what_sounded_great}
-                  </div>
-                  <div className="small" style={{ color: 'var(--warning)' }}>
-                    <strong>Ajusta en tu próximo intento:</strong>{' '}
-                    {aiEval.retry_focus_es}
-                  </div>
-                  {aiEval.pronunciation_tip ? (
-                    <div className="tiny muted">{aiEval.pronunciation_tip}</div>
+                  {!aiEval.passed && aiEval.retry_focus_es?.trim() ? (
+                    <div className="small" style={{ color: 'var(--danger)' }}>
+                      <strong>Qué debes corregir al repetir:</strong>{' '}
+                      {aiEval.retry_focus_es}
+                    </div>
+                  ) : aiEval.retry_focus_es?.trim() ? (
+                    <div className="small muted">
+                      <strong>Consejo extra:</strong> {aiEval.retry_focus_es}
+                    </div>
                   ) : null}
+                  {aiEval.pronunciation_tip?.trim() ? (
+                    <div className="tiny muted">
+                      <strong>Tip fonético:</strong> {aiEval.pronunciation_tip}
+                    </div>
+                  ) : null}
+
+                  <div className="row gap-sm" style={{ marginTop: 4, flexWrap: 'wrap' }}>
+                    {aiEval.passed ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleAdvanceExercise}
+                      >
+                        <CheckCircle2 size={14} /> Siguiente ejercicio →
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={busyPron !== null}
+                        onClick={() => void handleStartRecord()}
+                      >
+                        <Mic size={14} /> Repetir hasta que quede bien
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : null}
 
@@ -503,35 +591,6 @@ export function MistakesView({
               {pronStatusMsg ? (
                 <div className="banner-ok">{pronStatusMsg}</div>
               ) : null}
-
-              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busyPron !== null}
-                    onClick={() => void handleSavePractice(true)}
-                  >
-                    <CheckCircle2 size={14} /> Me salió claro (guardar progreso)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    disabled={busyPron !== null}
-                    onClick={() => void handleSavePractice(false)}
-                  >
-                    <RefreshCw size={14} /> Seguir practicando después
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  className="btn-ghost-sm"
-                  onClick={resetAttempt}
-                >
-                  Reintentar limpio
-                </button>
-              </div>
             </div>
           ) : null}
 
