@@ -90,6 +90,9 @@ async function main() {
       uk_notes_enabled: true,
       correction_strictness: 'balanced',
       extra_tutor_instructions: '',
+      avatar_style: 'alex',
+      tutor_name: 'Alex',
+      learning_goal: 'daily_conversation',
     },
     unidad_en_curso: {
       id: 'A0-01',

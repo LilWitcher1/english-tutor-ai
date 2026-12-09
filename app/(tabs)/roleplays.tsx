@@ -1,8 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { useLocalSearchParams } from 'expo-router';
+import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -20,7 +22,16 @@ import {
   InteractiveUserText,
 } from '../../src/components/InteractiveBubbleText';
 import { RoleplayCharacterIcon } from '../../src/components/RoleplayCharacterIcon';
-import { addXpAndUpdateStreak } from '../../src/db/repositories/profileRepo';
+import { TurnSubtitlesBar } from '../../src/components/TurnSubtitlesBar';
+import {
+  deleteCustomRoleplay,
+  listCustomRoleplays,
+  saveCustomRoleplay,
+} from '../../src/db/repositories/customRoleplayRepo';
+import {
+  addXpAndUpdateStreak,
+  updateProfileSettings,
+} from '../../src/db/repositories/profileRepo';
 import {
   deleteRoleplaySession,
   listSavedRoleplaySessions,
@@ -34,6 +45,15 @@ import type {
   WordCorrectionItem,
 } from '../../src/domain/interactiveText';
 import {
+  CUSTOM_ROLEPLAY_TONES,
+  validateCustomRoleplayDraft,
+  type CustomRoleplayTone,
+} from '../../src/domain/customRoleplay';
+import {
+  getLearningGoalMeta,
+  rankRoleplayScenariosForGoal,
+} from '../../src/domain/learningGoals';
+import {
   ROLEPLAY_CATEGORIES,
   ROLEPLAY_SCENARIOS,
   type RoleplayCategory,
@@ -43,7 +63,12 @@ import type {
   ExplainAnswerResponse,
   TutorCorrection,
 } from '../../src/domain/tutorSchemas';
-import type { TutorEmotion } from '../../src/domain/types';
+import {
+  CEFR_LEVELS,
+  type BaseAccent,
+  type CEFRLevel,
+  type TutorEmotion,
+} from '../../src/domain/types';
 import {
   ManualAudioRecorder,
   type RecordedAudioClip,
@@ -70,6 +95,8 @@ interface RoleplayMessage {
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
   corrections: TutorCorrection[];
+  pronunciationTip?: string | null;
+  isCoachingPause?: boolean;
   explanation?: ExplainAnswerResponse;
 }
 
@@ -89,12 +116,31 @@ export default function RoleplaysScreen() {
   const { colors } = useAppTheme();
   const styles = useThemedStyles(createStyles);
   const { db, profile, envStatus, refresh } = useDb();
+  const routeParams = useLocalSearchParams<{
+    scenarioId?: string;
+    nonce?: string;
+  }>();
   const [selectedCategory, setSelectedCategory] = useState<
-    'ALL' | RoleplayCategory
+    'ALL' | 'CUSTOM' | RoleplayCategory
   >('ALL');
+  const [customScenarios, setCustomScenarios] = useState<RoleplayScenario[]>([]);
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [creatorContext, setCreatorContext] = useState('');
+  const [creatorGoal, setCreatorGoal] = useState('');
+  const [creatorInterlocutor, setCreatorInterlocutor] = useState('');
+  const [creatorLevel, setCreatorLevel] = useState<CEFRLevel>('A2');
+  const [creatorAccent, setCreatorAccent] = useState<BaseAccent>('en-US');
+  const [creatorTone, setCreatorTone] = useState<CustomRoleplayTone>('cotidiano');
+  const [creatorCategory, setCreatorCategory] =
+    useState<RoleplayCategory>('Cotidiano');
+  const [creatorBusy, setCreatorBusy] = useState(false);
+  const [creatorError, setCreatorError] = useState<string | null>(null);
   const [activeScenario, setActiveScenario] = useState<RoleplayScenario | null>(
     null
   );
+  const [captureMode, setCaptureMode] = useState<'hold' | 'tap'>('hold');
+  const holdPressedRef = useRef(false);
+  const handledLaunchRef = useRef('');
   const [messages, setMessages] = useState<RoleplayMessage[]>([]);
   const [turnNumber, setTurnNumber] = useState(1);
   const [progressPct, setProgressPct] = useState(0);
@@ -138,10 +184,117 @@ export default function RoleplaysScreen() {
       .catch(() => {
         // Non-fatal
       });
+    void listCustomRoleplays(db)
+      .then((items) => {
+        if (!active) return;
+        setCustomScenarios(items);
+      })
+      .catch(() => {
+        // Non-fatal
+      });
     return () => {
       active = false;
     };
   }, [db, profile?.updated_at]);
+
+  const rankedAllScenarios = useMemo(
+    () =>
+      rankRoleplayScenariosForGoal(
+        [...customScenarios, ...ROLEPLAY_SCENARIOS],
+        profile?.learning_goal,
+        profile?.cefr_level ?? 'A1'
+      ),
+    [customScenarios, profile?.learning_goal, profile?.cefr_level]
+  );
+
+  const openCreatorModal = () => {
+    setCreatorLevel(profile?.cefr_level ?? 'A2');
+    setCreatorAccent(profile?.base_accent ?? 'en-US');
+    setCreatorError(null);
+    setCreatorOpen(true);
+  };
+
+  const handleGenerateCustomRoleplay = async () => {
+    if (!db || !profile) return;
+    setCreatorError(null);
+    const validated = validateCustomRoleplayDraft(
+      {
+        contextEs: creatorContext,
+        userGoalEs: creatorGoal,
+        interlocutorEs: creatorInterlocutor,
+        cefrHint: creatorLevel,
+        accent: creatorAccent,
+        tone: creatorTone,
+        category: creatorCategory,
+      },
+      profile.cefr_level,
+      profile.base_accent
+    );
+    if (!validated.valid) {
+      setCreatorError(validated.errorEs ?? 'Completa los campos obligatorios.');
+      return;
+    }
+    if (!envStatus.configured) {
+      setCreatorError(
+        'Falta configurar una clave API de Gemini en Ajustes para crear un escenario con IA.'
+      );
+      return;
+    }
+
+    setCreatorBusy(true);
+    try {
+      const gemini = createGeminiService({
+        db,
+        defaultModel: profile.preferred_model,
+        keyMode: profile.api_key_mode,
+        allowPaidTts: profile.allow_paid_tts,
+      });
+      const result = await gemini.generateCustomRoleplay({
+        draft: validated.normalized,
+        cefrLevel: profile.cefr_level,
+        baseAccent: profile.base_accent,
+        learningGoal: profile.learning_goal,
+      });
+      const saved = await saveCustomRoleplay(db, result.data);
+      setCustomScenarios((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+      setCreatorContext('');
+      setCreatorGoal('');
+      setCreatorInterlocutor('');
+      setCreatorOpen(false);
+      setSelectedCategory('ALL');
+      await refresh();
+    } catch (err) {
+      setCreatorError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo generar el roleplay. Revisa tu clave o conexión e inténtalo de nuevo.'
+      );
+    } finally {
+      setCreatorBusy(false);
+    }
+  };
+
+  const handleDeleteCustomRoleplay = async (scenario: RoleplayScenario) => {
+    if (!db || !scenario.isCustom) return;
+    try {
+      await deleteCustomRoleplay(db, scenario.id);
+      setCustomScenarios((prev) => prev.filter((s) => s.id !== scenario.id));
+      setSavedSessions((prev) => {
+        const next = { ...prev };
+        delete next[scenario.id];
+        return next;
+      });
+      if (activeScenario?.id === scenario.id) {
+        await stopTutorSpeech();
+        setActiveScenario(null);
+      }
+      await refresh();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'No se pudo eliminar el roleplay.'
+      );
+    }
+  };
 
   const persistSession = async (params: {
     scenarioId: string;
@@ -233,6 +386,20 @@ export default function RoleplaysScreen() {
     });
   };
 
+  const speakQuickPhrase = (scenario: RoleplayScenario, phrase: string) => {
+    const clean = phrase.trim();
+    if (!clean || !profile) return;
+    setLoadingTtsId(null);
+    setPlayingId(null);
+    void speakTutorText(clean, {
+      rate: profile.speech_rate,
+      language: scenario.character.accent,
+      engine: 'local_speech',
+      preferredGender: scenario.character.gender,
+      pitch: scenario.character.pitch,
+    });
+  };
+
   const handleStartScenario = async (scenario: RoleplayScenario) => {
     if (!db || !profile || !envStatus.configured) {
       setErrorBanner(
@@ -261,6 +428,7 @@ export default function RoleplaysScreen() {
         scenario,
         cefrLevel: profile.cefr_level,
         extraInstructions: profile.extra_tutor_instructions,
+        tutorAvatarStyle: profile.avatar_style,
       });
       const botMsg: RoleplayMessage = {
         id: makeUid('rp-bot'),
@@ -382,21 +550,25 @@ export default function RoleplaysScreen() {
             }
           : {}),
         extraInstructions: profile.extra_tutor_instructions,
+        tutorAvatarStyle: profile.avatar_style,
       });
 
       const finalUserText =
         res.data.transcription_user.trim() || trimmed || '(Respuesta de voz)';
 
+      const isPause = Boolean(res.data.is_coaching_pause);
       const botMsg: RoleplayMessage = {
         id: makeUid('rp-bot'),
         role: 'bot',
         textEn: res.data.bot_reply_en,
         textEsHint: res.data.bot_reply_es_hint,
         mood: res.data.character_mood,
-        revealedText: !audioFirst,
-        revealedTranslation: false,
+        revealedText: !audioFirst || isPause,
+        revealedTranslation: isPause,
         vocabHighlights: res.data.vocab_highlights,
         corrections: res.data.corrections,
+        pronunciationTip: res.data.pronunciation_tip ?? null,
+        isCoachingPause: isPause,
       };
 
       const userTurnMsg: RoleplayMessage = {
@@ -409,16 +581,21 @@ export default function RoleplaysScreen() {
       const nextMessages: RoleplayMessage[] = [...priorMsgsSnapshot, userTurnMsg, botMsg];
       setMessages(nextMessages);
 
-      const nextTurnNumber = Math.min(scenario.maxTurns, turnNumber + 1);
-      const nextProgressPct = res.data.mission_progress;
+      const nextTurnNumber = isPause
+        ? turnNumber
+        : Math.min(scenario.maxTurns, turnNumber + 1);
+      const nextProgressPct = isPause
+        ? progressPct
+        : Math.max(progressPct, res.data.mission_progress);
       let nextXpAwardedTotal = xpAwardedTotal;
       const nextCompleted = Boolean(
-        res.data.mission_completed || completedFeedback
+        (!isPause && res.data.mission_completed) || completedFeedback
       );
-      const nextCompletedFeedback = res.data.mission_completed
-        ? res.data.completion_feedback_es ??
-          `¡Genial! Completaste "${scenario.titleEs}" con ${scenario.character.name}.`
-        : completedFeedback;
+      const nextCompletedFeedback =
+        !isPause && res.data.mission_completed
+          ? res.data.completion_feedback_es ??
+            `¡Genial! Completaste "${scenario.titleEs}" con ${scenario.character.name}.`
+          : completedFeedback;
 
       setProgressPct(nextProgressPct);
       setTurnNumber(nextTurnNumber);
@@ -520,7 +697,7 @@ export default function RoleplaysScreen() {
     }
   };
 
-  const handleStartRec = async () => {
+  const handleStartRec = async (fromHold = false) => {
     if (busyAction !== null || isRecording) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
@@ -528,10 +705,19 @@ export default function RoleplaysScreen() {
     try {
       await recorderRef.current.startRecording({
         onStatus: setRecStatus,
-        onMaxDurationReached: () => void handleStopRec(),
+        onMaxDurationReached: () => {
+          holdPressedRef.current = false;
+          void handleStopRec();
+        },
       });
+      if (fromHold && !holdPressedRef.current) {
+        await recorderRef.current.cancelRecording();
+        setIsRecording(false);
+        return;
+      }
       setIsRecording(true);
     } catch (err) {
+      holdPressedRef.current = false;
       setIsRecording(false);
       setErrorBanner(
         err instanceof Error ? err.message : 'No se pudo usar el micrófono.'
@@ -540,6 +726,7 @@ export default function RoleplaysScreen() {
   };
 
   const handleStopRec = async () => {
+    holdPressedRef.current = false;
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
       return;
@@ -554,6 +741,19 @@ export default function RoleplaysScreen() {
         err instanceof Error ? err.message : 'Error procesando el audio.'
       );
     }
+  };
+
+  const handleCancelRec = async () => {
+    holdPressedRef.current = false;
+    await recorderRef.current.cancelRecording();
+    setIsRecording(false);
+  };
+
+  const toggleSubtitles = async () => {
+    if (!db) return;
+    const current = profile?.subtitles_enabled ?? true;
+    await updateProfileSettings(db, { subtitles_enabled: !current });
+    await refresh();
   };
 
   const handlePlayUserClip = async (msg: RoleplayMessage) => {
@@ -582,21 +782,53 @@ export default function RoleplaysScreen() {
     }
   };
 
+  useEffect(() => {
+    const scenarioId = routeParams.scenarioId;
+    if (!scenarioId || !db || !profile) return;
+    const key = `${scenarioId}:${routeParams.nonce ?? ''}`;
+    if (handledLaunchRef.current === key) return;
+    const match = rankedAllScenarios.find((s) => s.scenario.id === scenarioId)?.scenario;
+    if (!match) return;
+    handledLaunchRef.current = key;
+    const saved = savedSessions[match.id];
+    if (saved && saved.messages.length > 0) {
+      handleContinueScenario(match);
+    } else {
+      void handleStartScenario(match);
+    }
+  }, [
+    routeParams.scenarioId,
+    routeParams.nonce,
+    db,
+    profile,
+    rankedAllScenarios,
+    savedSessions,
+  ]);
+
   if (!activeScenario) {
-    const visible =
-      selectedCategory === 'ALL'
-        ? ROLEPLAY_SCENARIOS
-        : ROLEPLAY_SCENARIOS.filter((s) => s.category === selectedCategory);
+    const goalMeta = getLearningGoalMeta(profile?.learning_goal);
+    const visible = rankedAllScenarios.filter(({ scenario }) => {
+      if (selectedCategory === 'ALL') return true;
+      if (selectedCategory === 'CUSTOM') return Boolean(scenario.isCustom);
+      return scenario.category === selectedCategory;
+    });
 
     return (
       <SafeAreaView style={styles.safeArea} edges={['top']}>
         <ScrollView contentContainerStyle={styles.catalogContent}>
-          <Text style={styles.catalogTitle}>Roleplays con IA</Text>
-          <Text style={styles.catalogSubtitle}>
-            Practica escenas reales con personajes con sentido del humor y voz
-            propia. Toca palabras en negrita o en amarillo dentro del chat para
-            ver traducciones y correcciones.
-          </Text>
+          <View style={styles.catalogHeadRow}>
+            <View style={styles.flex1}>
+              <Text style={styles.catalogTitle}>Roleplays con IA</Text>
+              <Text style={styles.catalogSubtitle}>
+                Objetivo actual: {goalMeta.labelEs} · Toca palabras para ver
+                traducción y escucharlas.
+              </Text>
+            </View>
+            <Pressable style={styles.creatorOpenBtn} onPress={openCreatorModal}>
+              <Ionicons name="add-circle" size={16} color={colors.onAccent} />
+              <Text style={styles.creatorOpenBtnText}>Crear propio</Text>
+            </Pressable>
+          </View>
 
           <ScrollView
             horizontal
@@ -616,7 +848,23 @@ export default function RoleplaysScreen() {
                   selectedCategory === 'ALL' && styles.filterTextActive,
                 ]}
               >
-                Todos ({ROLEPLAY_SCENARIOS.length})
+                Todos ({rankedAllScenarios.length})
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[
+                styles.filterPill,
+                selectedCategory === 'CUSTOM' && styles.filterPillActive,
+              ]}
+              onPress={() => setSelectedCategory('CUSTOM')}
+            >
+              <Text
+                style={[
+                  styles.filterText,
+                  selectedCategory === 'CUSTOM' && styles.filterTextActive,
+                ]}
+              >
+                Mis roleplays ({customScenarios.length})
               </Text>
             </Pressable>
             {ROLEPLAY_CATEGORIES.map((cat) => {
@@ -647,7 +895,23 @@ export default function RoleplaysScreen() {
           ) : null}
 
           <View style={styles.cardsStack}>
-            {visible.map((sc) => {
+            {visible.length === 0 ? (
+              <View style={styles.scenarioCard}>
+                <Text style={styles.scenarioTitle}>
+                  Aún no hay escenarios en esta categoría
+                </Text>
+                <Text style={styles.scenarioDesc}>
+                  Crea tu primer roleplay personalizado describiendo la situación,
+                  tu objetivo y con quién hablarás.
+                </Text>
+                <Pressable style={styles.startBtn} onPress={openCreatorModal}>
+                  <Ionicons name="add-circle" size={16} color={colors.onAccent} />
+                  <Text style={styles.startBtnText}>Crear roleplay propio</Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            {visible.map(({ scenario: sc, recommendedForGoal }) => {
               const saved = savedSessions[sc.id];
               const hasSaved = Boolean(saved && saved.messages.length > 0);
               return (
@@ -661,6 +925,18 @@ export default function RoleplaysScreen() {
                             {sc.cefrHint} · {sc.character.accent}
                           </Text>
                         </View>
+                        {sc.isCustom ? (
+                          <View style={styles.customRpBadge}>
+                            <Text style={styles.customRpBadgeText}>Propio</Text>
+                          </View>
+                        ) : null}
+                        {recommendedForGoal ? (
+                          <View style={styles.goalMatchBadge}>
+                            <Text style={styles.goalMatchBadgeText}>
+                              Recomendado
+                            </Text>
+                          </View>
+                        ) : null}
                         {hasSaved && saved ? (
                           saved.completed ? (
                             <View style={styles.doneBadge}>
@@ -736,28 +1012,265 @@ export default function RoleplaysScreen() {
                           />
                           <Text style={styles.secondaryBtnText}>Repasar</Text>
                         </Pressable>
+                        {sc.isCustom ? (
+                          <Pressable
+                            style={styles.customRpDeleteBtn}
+                            onPress={() => void handleDeleteCustomRoleplay(sc)}
+                            accessibilityLabel={`Eliminar ${sc.titleEs}`}
+                          >
+                            <Ionicons
+                              name="trash-outline"
+                              size={16}
+                              color={colors.dangerText}
+                            />
+                          </Pressable>
+                        ) : null}
                       </View>
                     </>
                   ) : (
-                    <Pressable
-                      style={styles.startBtn}
-                      onPress={() => void handleStartScenario(sc)}
-                    >
-                      <Ionicons
-                        name="sparkles"
-                        size={15}
-                        color={colors.onAccent}
-                      />
-                      <Text style={styles.startBtnText}>
-                        Empezar +{sc.xpReward} XP
-                      </Text>
-                    </Pressable>
+                    <View style={styles.cardActionsRow}>
+                      <Pressable
+                        style={[styles.startBtn, styles.flex1]}
+                        onPress={() => void handleStartScenario(sc)}
+                      >
+                        <Ionicons
+                          name="sparkles"
+                          size={15}
+                          color={colors.onAccent}
+                        />
+                        <Text style={styles.startBtnText}>
+                          Empezar +{sc.xpReward} XP
+                        </Text>
+                      </Pressable>
+                      {sc.isCustom ? (
+                        <Pressable
+                          style={styles.customRpDeleteBtn}
+                          onPress={() => void handleDeleteCustomRoleplay(sc)}
+                          accessibilityLabel={`Eliminar ${sc.titleEs}`}
+                        >
+                          <Ionicons
+                            name="trash-outline"
+                            size={16}
+                            color={colors.dangerText}
+                          />
+                        </Pressable>
+                      ) : null}
+                    </View>
                   )}
                 </View>
               );
             })}
           </View>
         </ScrollView>
+
+        <Modal
+          visible={creatorOpen}
+          transparent
+          animationType="slide"
+          onRequestClose={() => {
+            if (!creatorBusy) setCreatorOpen(false);
+          }}
+        >
+          <View style={styles.creatorModalBackdrop}>
+            <KeyboardAvoidingView
+              behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+              style={styles.creatorModalWrap}
+            >
+              <View style={styles.creatorModalCard}>
+                <View style={styles.creatorModalHeader}>
+                  <Text style={styles.creatorModalTitle}>
+                    Crear roleplay personalizado
+                  </Text>
+                  <Pressable
+                    disabled={creatorBusy}
+                    onPress={() => setCreatorOpen(false)}
+                    hitSlop={8}
+                  >
+                    <Ionicons
+                      name="close"
+                      size={22}
+                      color={colors.textSecondary}
+                    />
+                  </Pressable>
+                </View>
+
+                <ScrollView contentContainerStyle={styles.creatorModalBody}>
+                  <Text style={styles.creatorFieldLabel}>
+                    Contexto de la escena *
+                  </Text>
+                  <TextInput
+                    style={[styles.textInput, styles.creatorMultiline]}
+                    value={creatorContext}
+                    onChangeText={setCreatorContext}
+                    placeholder="Ej.: Devolución de un abrigo defectuoso en Londres sin ticket de papel."
+                    placeholderTextColor={colors.textMuted}
+                    multiline
+                    editable={!creatorBusy}
+                  />
+
+                  <Text style={styles.creatorFieldLabel}>
+                    Tu objetivo en la conversación *
+                  </Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={creatorGoal}
+                    onChangeText={setCreatorGoal}
+                    placeholder="Ej.: Conseguir el reembolso completo con educación y firmeza."
+                    placeholderTextColor={colors.textMuted}
+                    editable={!creatorBusy}
+                  />
+
+                  <Text style={styles.creatorFieldLabel}>
+                    Tipo de interlocutor *
+                  </Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={creatorInterlocutor}
+                    onChangeText={setCreatorInterlocutor}
+                    placeholder="Ej.: Encargada de tienda ocupada pero justa"
+                    placeholderTextColor={colors.textMuted}
+                    editable={!creatorBusy}
+                  />
+
+                  <Text style={styles.creatorFieldLabel}>Nivel CEFR</Text>
+                  <View style={styles.creatorChipRow}>
+                    {CEFR_LEVELS.map((lvl) => (
+                      <Pressable
+                        key={lvl}
+                        disabled={creatorBusy}
+                        style={[
+                          styles.creatorChip,
+                          creatorLevel === lvl && styles.creatorChipActive,
+                        ]}
+                        onPress={() => setCreatorLevel(lvl)}
+                      >
+                        <Text
+                          style={[
+                            styles.creatorChipText,
+                            creatorLevel === lvl && styles.creatorChipTextActive,
+                          ]}
+                        >
+                          {lvl}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+
+                  <Text style={styles.creatorFieldLabel}>Acento</Text>
+                  <View style={styles.creatorChipRow}>
+                    {(['en-US', 'en-GB'] as const).map((acc) => (
+                      <Pressable
+                        key={acc}
+                        disabled={creatorBusy}
+                        style={[
+                          styles.creatorChip,
+                          creatorAccent === acc && styles.creatorChipActive,
+                        ]}
+                        onPress={() => setCreatorAccent(acc)}
+                      >
+                        <Text
+                          style={[
+                            styles.creatorChipText,
+                            creatorAccent === acc && styles.creatorChipTextActive,
+                          ]}
+                        >
+                          {acc === 'en-US' ? 'EE. UU. (en-US)' : 'Reino Unido (en-GB)'}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+
+                  <Text style={styles.creatorFieldLabel}>Tono del personaje</Text>
+                  <View style={styles.creatorChipRow}>
+                    {CUSTOM_ROLEPLAY_TONES.map((tone) => (
+                      <Pressable
+                        key={tone}
+                        disabled={creatorBusy}
+                        style={[
+                          styles.creatorChip,
+                          creatorTone === tone && styles.creatorChipActive,
+                        ]}
+                        onPress={() => setCreatorTone(tone)}
+                      >
+                        <Text
+                          style={[
+                            styles.creatorChipText,
+                            creatorTone === tone && styles.creatorChipTextActive,
+                          ]}
+                        >
+                          {tone.charAt(0).toUpperCase() + tone.slice(1)}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+
+                  <Text style={styles.creatorFieldLabel}>Categoría</Text>
+                  <View style={styles.creatorChipRow}>
+                    {ROLEPLAY_CATEGORIES.map((cat) => (
+                      <Pressable
+                        key={cat}
+                        disabled={creatorBusy}
+                        style={[
+                          styles.creatorChip,
+                          creatorCategory === cat && styles.creatorChipActive,
+                        ]}
+                        onPress={() => setCreatorCategory(cat)}
+                      >
+                        <Text
+                          style={[
+                            styles.creatorChipText,
+                            creatorCategory === cat &&
+                              styles.creatorChipTextActive,
+                          ]}
+                        >
+                          {cat}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+
+                  {creatorError ? (
+                    <View style={styles.bannerError}>
+                      <Text style={styles.bannerErrorText}>{creatorError}</Text>
+                    </View>
+                  ) : null}
+
+                  <View style={styles.creatorModalActions}>
+                    <Pressable
+                      style={[styles.repasarBtn, styles.flex1]}
+                      disabled={creatorBusy}
+                      onPress={() => setCreatorOpen(false)}
+                    >
+                      <Text style={styles.secondaryBtnText}>Cancelar</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.startBtn, styles.flex1]}
+                      disabled={creatorBusy}
+                      onPress={() => void handleGenerateCustomRoleplay()}
+                    >
+                      {creatorBusy ? (
+                        <ActivityIndicator size="small" color={colors.onAccent} />
+                      ) : (
+                        <Ionicons
+                          name="sparkles"
+                          size={15}
+                          color={colors.onAccent}
+                        />
+                      )}
+                      <Text style={styles.startBtnText}>
+                        {creatorBusy
+                          ? 'Creando con IA...'
+                          : creatorError
+                            ? 'Reintentar'
+                            : 'Generar escenario'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </ScrollView>
+              </View>
+            </KeyboardAvoidingView>
+          </View>
+        </Modal>
       </SafeAreaView>
     );
   }
@@ -831,6 +1344,24 @@ export default function RoleplaysScreen() {
               })}
             </View>
             <Pressable
+              style={[
+                styles.speedChip,
+                (profile?.subtitles_enabled ?? true) && styles.speedChipActive,
+              ]}
+              onPress={() => void toggleSubtitles()}
+              accessibilityLabel="Activar o desactivar subtítulos"
+            >
+              <Text
+                style={[
+                  styles.speedText,
+                  (profile?.subtitles_enabled ?? true) &&
+                    styles.speedTextActive,
+                ]}
+              >
+                Subt. {(profile?.subtitles_enabled ?? true) ? 'ON' : 'OFF'}
+              </Text>
+            </Pressable>
+            <Pressable
               style={styles.backBtn}
               disabled={busyAction !== null}
               onPress={() => void handleRepasarScenario(activeScenario)}
@@ -901,6 +1432,13 @@ export default function RoleplaysScreen() {
                       isBot ? styles.botBubble : styles.userBubble,
                     ]}
                   >
+                    {isBot && msg.isCoachingPause ? (
+                      <View style={styles.coachingPauseBadge}>
+                        <Text style={styles.coachingPauseBadgeText}>
+                          Modo tutor · Pausa del rol
+                        </Text>
+                      </View>
+                    ) : null}
                     {isBot ? (
                       audioFirst && !msg.revealedText ? (
                         <Text style={styles.hiddenAudioText}>
@@ -911,6 +1449,9 @@ export default function RoleplaysScreen() {
                           text={msg.textEn}
                           vocabHighlights={msg.vocabHighlights}
                           extraGlossary={glossary}
+                          onSpeakPhrase={(phrase) =>
+                            speakQuickPhrase(activeScenario, phrase)
+                          }
                         />
                       )
                     ) : (
@@ -1109,10 +1650,10 @@ export default function RoleplaysScreen() {
                   />
                 ) : null}
 
-                {isBot && msg.corrections.length > 0 ? (
+                {isBot && (msg.corrections.length > 0 || Boolean(msg.pronunciationTip)) ? (
                   <FeedbackCard
                     corrections={msg.corrections}
-                    pronunciationTip={null}
+                    pronunciationTip={msg.pronunciationTip ?? null}
                     ukDifference={null}
                     connectedSpeechTip={null}
                     turn8MiniSummary={null}
@@ -1161,8 +1702,73 @@ export default function RoleplaysScreen() {
           ) : null}
         </ScrollView>
 
+        <TurnSubtitlesBar
+          enabled={profile?.subtitles_enabled ?? true}
+          speakerLabel={activeScenario.character.name}
+          tutorLabel={activeScenario.character.name}
+          lastUserText={
+            [...messages]
+              .reverse()
+              .find(
+                (m) =>
+                  m.role === 'user' && !m.textEn.startsWith('🎤 Analizando audio')
+              )?.textEn ?? null
+          }
+          lastBotText={
+            [...messages].reverse().find((m) => m.role === 'bot')?.textEn ?? null
+          }
+          lastBotTranslationEs={
+            [...messages].reverse().find((m) => m.role === 'bot')?.textEsHint ??
+            null
+          }
+          isRecording={isRecording}
+          isTranscribing={busyAction === 'send'}
+          isBotSpeaking={playingId !== null}
+          onToggleEnabled={() => void toggleSubtitles()}
+        />
+
         <View style={styles.footer}>
-          {isRecording ? (
+          <View style={styles.pttModeRow}>
+            <View style={styles.pttToggleGroup}>
+              <Pressable
+                style={[
+                  styles.pttModeBtn,
+                  captureMode === 'hold' && styles.pttModeBtnActive,
+                ]}
+                onPress={() => setCaptureMode('hold')}
+              >
+                <Text
+                  style={[
+                    styles.pttModeText,
+                    captureMode === 'hold' && styles.pttModeTextActive,
+                  ]}
+                >
+                  Pulsar para hablar
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.pttModeBtn,
+                  captureMode === 'tap' && styles.pttModeBtnActive,
+                ]}
+                onPress={() => setCaptureMode('tap')}
+              >
+                <Text
+                  style={[
+                    styles.pttModeText,
+                    captureMode === 'tap' && styles.pttModeTextActive,
+                  ]}
+                >
+                  Toque manual
+                </Text>
+              </Pressable>
+            </View>
+            <Text style={styles.pttPrivacyText} numberOfLines={1}>
+              Micro inactivo salvo al grabar; audio enviado solo a Gemini
+            </Text>
+          </View>
+
+          {isRecording && captureMode === 'tap' ? (
             <View style={styles.recBox}>
               <AudioWaveform
                 level={recStatus.level}
@@ -1179,57 +1785,102 @@ export default function RoleplaysScreen() {
                 </Pressable>
                 <Pressable
                   style={styles.cancelRecBtn}
-                  onPress={() => {
-                    void recorderRef.current.cancelRecording();
-                    setIsRecording(false);
-                  }}
+                  onPress={() => void handleCancelRec()}
                 >
                   <Text style={styles.cancelRecText}>Cancelar</Text>
                 </Pressable>
               </View>
             </View>
           ) : (
-            <View style={styles.inputRow}>
-              <Pressable
-                style={styles.micHeroBtn}
-                disabled={busyAction !== null}
-                onPress={() => void handleStartRec()}
-              >
-                <Ionicons name="mic" size={22} color={colors.onAccent} />
-              </Pressable>
-              <TextInput
-                style={styles.textInput}
-                value={inputText}
-                onChangeText={setInputText}
-                placeholder={`Responde a ${activeScenario.character.name}...`}
-                placeholderTextColor={colors.textMuted}
-                editable={busyAction === null}
-              />
-              <Pressable
-                style={[
-                  styles.sendBtn,
-                  inputText.trim().length > 0 && busyAction === null
-                    ? styles.sendBtnActive
-                    : styles.sendBtnIdle,
-                ]}
-                disabled={busyAction !== null || !inputText.trim()}
-                onPress={() => void handleSendTurn()}
-              >
-                {busyAction === 'send' ? (
-                  <ActivityIndicator size="small" color={colors.onAccent} />
-                ) : (
-                  <Ionicons
-                    name="send"
-                    size={17}
-                    color={
-                      inputText.trim().length > 0
-                        ? colors.onAccent
-                        : colors.textMuted
-                    }
+            <>
+              {isRecording && captureMode === 'hold' ? (
+                <View style={styles.recBox}>
+                  <AudioWaveform
+                    level={recStatus.level}
+                    durationMs={recStatus.durationMs}
+                    label={`Grabando para ${activeScenario.character.name}... suelta para enviar`}
                   />
+                </View>
+              ) : null}
+
+              <View style={styles.inputRow}>
+                {captureMode === 'hold' ? (
+                  <Pressable
+                    style={[
+                      styles.pttHoldBtn,
+                      isRecording && styles.pttHoldBtnRecording,
+                    ]}
+                    disabled={busyAction !== null && !isRecording}
+                    onPressIn={() => {
+                      if (busyAction !== null || isRecording) return;
+                      holdPressedRef.current = true;
+                      void handleStartRec(true);
+                    }}
+                    onPressOut={() => {
+                      holdPressedRef.current = false;
+                      if (recorderRef.current.isRecording) {
+                        void handleStopRec();
+                      }
+                    }}
+                  >
+                    <Ionicons name="mic" size={18} color={colors.onAccent} />
+                    <Text style={styles.pttHoldBtnText}>
+                      {isRecording ? 'Suelta para enviar' : 'Mantén para hablar'}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    style={styles.micHeroBtn}
+                    disabled={busyAction !== null}
+                    onPress={() => void handleStartRec(false)}
+                  >
+                    <Ionicons name="mic" size={22} color={colors.onAccent} />
+                  </Pressable>
                 )}
-              </Pressable>
-            </View>
+
+                {isRecording && captureMode === 'hold' ? (
+                  <Pressable
+                    style={styles.cancelRecBtn}
+                    onPress={() => void handleCancelRec()}
+                  >
+                    <Text style={styles.cancelRecText}>Cancelar</Text>
+                  </Pressable>
+                ) : null}
+
+                <TextInput
+                  style={styles.textInput}
+                  value={inputText}
+                  onChangeText={setInputText}
+                  placeholder={`Responde a ${activeScenario.character.name}...`}
+                  placeholderTextColor={colors.textMuted}
+                  editable={busyAction === null && !isRecording}
+                />
+                <Pressable
+                  style={[
+                    styles.sendBtn,
+                    inputText.trim().length > 0 && busyAction === null
+                      ? styles.sendBtnActive
+                      : styles.sendBtnIdle,
+                  ]}
+                  disabled={busyAction !== null || !inputText.trim() || isRecording}
+                  onPress={() => void handleSendTurn()}
+                >
+                  {busyAction === 'send' ? (
+                    <ActivityIndicator size="small" color={colors.onAccent} />
+                  ) : (
+                    <Ionicons
+                      name="send"
+                      size={17}
+                      color={
+                        inputText.trim().length > 0
+                          ? colors.onAccent
+                          : colors.textMuted
+                      }
+                    />
+                  )}
+                </Pressable>
+              </View>
+            </>
           )}
         </View>
       </KeyboardAvoidingView>
@@ -1316,6 +1967,19 @@ const createStyles = (colors: ThemeColors) =>
     borderRadius: 999,
     paddingHorizontal: 8,
     paddingVertical: 2,
+  },
+  coachingPauseBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: colors.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    marginBottom: 4,
+  },
+  coachingPauseBadgeText: {
+    color: colors.accentText,
+    fontSize: 10,
+    fontWeight: '800',
   },
   levelBadgeText: {
     color: colors.accentText,
@@ -1694,5 +2358,189 @@ const createStyles = (colors: ThemeColors) =>
   },
   sendBtnActive: {
     backgroundColor: colors.accent,
+  },
+  catalogHeadRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  creatorOpenBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.accent,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  creatorOpenBtnText: {
+    color: colors.onAccent,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  customRpBadge: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  customRpBadgeText: {
+    color: colors.accentText,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  goalMatchBadge: {
+    backgroundColor: colors.successSoft,
+    borderColor: colors.success,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  goalMatchBadgeText: {
+    color: colors.successText,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  customRpDeleteBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: colors.dangerSoft,
+    borderColor: colors.danger,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  creatorModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    justifyContent: 'flex-end',
+  },
+  creatorModalWrap: {
+    width: '100%',
+  },
+  creatorModalCard: {
+    backgroundColor: colors.surface1,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderColor: colors.border,
+    borderWidth: 1,
+    maxHeight: '88%',
+    paddingTop: 14,
+    paddingHorizontal: 16,
+    paddingBottom: 20,
+  },
+  creatorModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  creatorModalTitle: {
+    color: colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  creatorModalBody: {
+    gap: 10,
+    paddingBottom: 16,
+  },
+  creatorFieldLabel: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  creatorMultiline: {
+    minHeight: 74,
+    textAlignVertical: 'top',
+  },
+  creatorChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  creatorChip: {
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  creatorChipActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  creatorChipText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  creatorChipTextActive: {
+    color: colors.accentText,
+    fontWeight: '700',
+  },
+  creatorModalActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 6,
+  },
+  pttModeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 6,
+  },
+  pttToggleGroup: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  pttModeBtn: {
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  pttModeBtnActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  pttModeText: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  pttModeTextActive: {
+    color: colors.accentText,
+    fontWeight: '700',
+  },
+  pttPrivacyText: {
+    flex: 1,
+    textAlign: 'right',
+    color: colors.textMuted,
+    fontSize: 10,
+  },
+  pttHoldBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.accent,
+    borderRadius: 22,
+    paddingHorizontal: 12,
+    height: 44,
+  },
+  pttHoldBtnRecording: {
+    backgroundColor: colors.danger,
+  },
+  pttHoldBtnText: {
+    color: colors.onAccent,
+    fontSize: 12,
+    fontWeight: '800',
   },
 });

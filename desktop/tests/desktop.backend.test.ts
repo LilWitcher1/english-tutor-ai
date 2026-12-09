@@ -6,6 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { resetStoredApiKeysMemoryForTests } from '../../src/config/apiKeyStore';
 import { resetDriveSyncMemoryForTests } from '../../src/config/driveSyncStore';
 import { getEnvStatus, getGeminiKeys } from '../../src/config/env';
+import { appendActiveTurn } from '../../src/db/repositories/sessionRepo';
 import {
   GeminiRateLimitError,
   resetFreeKeyCooldownForTests,
@@ -1107,7 +1108,7 @@ describe('Desktop Windows backend (100% offline mocks)', () => {
     backend.dispose();
   });
 
-  it('defaults app_theme to oscuro and persists claro_calido across SQLite close and reopen', async () => {
+  it('defaults app_theme to oscuro and persists claro across SQLite close and reopen', async () => {
     envSnapshot = clearProcessGeminiEnv();
     const dir = makeTempDir('tutor-win-theme-');
     const dbFile = path.join(dir, 'theme.db');
@@ -1129,8 +1130,8 @@ describe('Desktop Windows backend (100% offline mocks)', () => {
     const initial = await backend1.getBootstrapState();
     assert.equal(initial.profile.app_theme, 'oscuro');
 
-    const updated = await backend1.updateProfile({ app_theme: 'claro_calido' });
-    assert.equal(updated.profile.app_theme, 'claro_calido');
+    const updated = await backend1.updateProfile({ app_theme: 'claro' });
+    assert.equal(updated.profile.app_theme, 'claro');
 
     backend1.dispose();
     db1.close();
@@ -1145,8 +1146,217 @@ describe('Desktop Windows backend (100% offline mocks)', () => {
     });
 
     const reopened = await backend2.getBootstrapState();
-    assert.equal(reopened.profile.app_theme, 'claro_calido');
+    assert.equal(reopened.profile.app_theme, 'claro');
 
     backend2.dispose();
+  });
+
+  it('supports V11 daily plan, goal/subtitle settings, pronunciation practice, custom roleplays, and actionable session summaries', async () => {
+    envSnapshot = clearProcessGeminiEnv();
+    const dir = makeTempDir('tutor-win-v11-');
+    const db = new DesktopSqliteAdapter(path.join(dir, 'v11.db'));
+    openDbs.push(db);
+    const keyStorage = createDesktopKeyStorageAdapter(
+      path.join(dir, 'keys.enc.json'),
+      createFakeDpapiCrypto()
+    );
+    const ttsCache = new DesktopTtsDiskCache(path.join(dir, 'tts'));
+
+    let callIndex = 0;
+    const fakeGemini: GeminiClientFactory = () => ({
+      models: {
+        generateContent: async () => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            // createCustomRoleplay
+            return {
+              text: JSON.stringify({
+                title_es: 'Reunión de proyecto en Boston',
+                subtitle_es: 'Presenta tu avance trimestral ante tu manager.',
+                user_goal_es: 'Explicar dos logros y pedir una fecha de entrega realista.',
+                opening_context_en:
+                  'You sit down with your team lead at a sunlit Boston office to review Q4 milestones.',
+                character_name: 'Claire',
+                character_gender: 'F',
+                role_title_es: 'Líder de equipo',
+                tagline_es: 'Directa, práctica y abierta a soluciones',
+                humor_style_es: 'Comentarios ligeros sobre el café de la oficina.',
+                personality_prompt_en:
+                  'You are Claire, a pragmatic Boston engineering manager reviewing Q4 deliverables.',
+                key_vocab: [
+                  { word: 'milestone', translation_es: 'hito' },
+                  { word: 'realistic deadline', translation_es: 'plazo realista' },
+                  { word: 'on track', translation_es: 'en buen camino' },
+                  { word: 'push back', translation_es: 'posponer' },
+                ],
+              }),
+              usageMetadata: { promptTokenCount: 55, candidatesTokenCount: 45, totalTokenCount: 100 },
+            };
+          }
+          if (callIndex === 2) {
+            // startScenarioRoleplay on the custom scenario
+            return {
+              text: JSON.stringify({
+                bot_reply_en:
+                  'Grab a coffee and tell me: how are our Q4 milestones looking today?',
+                bot_reply_es_hint:
+                  'Tómate un café y dime: ¿cómo ves nuestros hitos del cuarto trimestre hoy?',
+                transcription_user: '',
+                character_mood: 'happy',
+                has_errors: false,
+                word_corrections: [],
+                corrections: [],
+                vocab_highlights: [{ phrase: 'milestones', translation_es: 'hitos' }],
+                mission_progress: 20,
+                mission_completed: false,
+                completion_feedback_es: null,
+              }),
+              usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 35, totalTokenCount: 85 },
+            };
+          }
+          if (callIndex === 3) {
+            // sendScenarioRoleplayTurn
+            return {
+              text: JSON.stringify({
+                bot_reply_en: 'Good plan—we can extend the QA deadline to Friday.',
+                bot_reply_es_hint: 'Buen plan: podemos ampliar el plazo de QA al viernes.',
+                transcription_user: 'API tests are on track, need a realistic deadline.',
+                character_mood: 'proud',
+                has_errors: false,
+                word_corrections: [],
+                corrections: [],
+                vocab_highlights: [{ phrase: 'deadline', translation_es: 'plazo' }],
+                mission_progress: 100,
+                mission_completed: true,
+                completion_feedback_es: 'Negociación clara y profesional.',
+              }),
+              usageMetadata: { promptTokenCount: 55, candidatesTokenCount: 35, totalTokenCount: 90 },
+            };
+          }
+          // summarizeSession
+          return {
+            text: JSON.stringify({
+              summary_text: 'Practicaste inglés profesional orientado a entrevistas y reuniones.',
+              understood_well: 'on track',
+              pending_topics: 'deadline negotiation',
+              strengths_es: ['Mantuviste frases directas y naturales en trabajo.'],
+              improvements_es: ['Añadir conectores como "however" al negociar plazos.'],
+              review_items: [
+                { item: 'realistic deadline', reason_es: 'Útil para negociar fechas.' },
+              ],
+              next_session_recommendation_es:
+                'Repite 2 frases de seguimiento profesional mañana.',
+            }),
+            usageMetadata: { promptTokenCount: 45, candidatesTokenCount: 35, totalTokenCount: 80 },
+          };
+        },
+      },
+    });
+
+    const backend = new DesktopBackendService({
+      db,
+      keyStorage,
+      ttsCache,
+      clientFactory: fakeGemini,
+      dbPath: path.join(dir, 'v11.db'),
+    });
+    await backend.saveApiKeys({ freeKey: FAKE_FREE_KEY });
+
+    const boot1 = await backend.updateProfile({
+      cefr_level: 'B1',
+      learning_goal: 'professional',
+      subtitles_enabled: false,
+    });
+    assert.equal(boot1.profile.learning_goal, 'professional');
+    assert.equal(boot1.profile.subtitles_enabled, false);
+    assert.equal(boot1.dailyPlan.steps.length, 4);
+
+    const firstStepId = boot1.dailyPlan.steps[0].id;
+    const bootToggled = await backend.toggleDailyPlanStep({
+      dayKey: boot1.dailyPlan.dayKey,
+      stepId: firstStepId,
+    });
+    assert.equal(bootToggled.dailyPlan.steps[0].completed, true);
+
+    const pronBefore = await backend.listPronunciationData();
+    assert.ok(pronBefore.exercises.length >= 1);
+    const pronSaved = await backend.recordPronunciationPractice({
+      unitId: boot1.currentUnit?.id ?? null,
+      targetText: pronBefore.exercises[0].targetText,
+      patternLabelEs: pronBefore.exercises[0].patternLabelEs,
+      passed: true,
+      usedAiEval: false,
+      feedbackEs: 'Buen ritmo y claridad.',
+    });
+    assert.equal(pronSaved.record.passed, true);
+    assert.equal(pronSaved.bootstrap.profile.xp, 5);
+
+    const customCreated = await backend.createCustomRoleplay({
+      contextEs: 'Revisión trimestral de proyecto con manager en Boston.',
+      userGoalEs: 'Pedir dos días más para pruebas QA.',
+      interlocutorEs: 'Engineering manager directa',
+      cefrHint: 'B1',
+      accent: 'en-US',
+      tone: 'profesional',
+      category: 'Trabajo',
+    });
+    assert.equal(customCreated.scenario.isCustom, true);
+
+    const rpStart = await backend.startScenarioRoleplay(customCreated.scenario.id);
+    assert.equal(rpStart.scenario.id, customCreated.scenario.id);
+    const rpTurn = await backend.sendScenarioRoleplayTurn({
+      scenarioId: customCreated.scenario.id,
+      history: [{ role: 'bot', text: rpStart.response.bot_reply_en }],
+      turnNumber: 2,
+      text: 'API tests are on track, need a realistic deadline.',
+      awardXp: false,
+    });
+    assert.equal(rpTurn.response.mission_completed, true);
+
+    await backend.deleteCustomRoleplay(customCreated.scenario.id);
+    assert.equal((await backend.listCustomRoleplays()).length, 0);
+
+    await appendActiveTurn(db, {
+      sessionUid: 'sess-win-1',
+      role: 'user',
+      textContent: 'I have finish the report yesterday.',
+      correctionsJson: JSON.stringify([
+        { original: 'I have finish', corrected: 'I finished', explanation_es: 'Pasado simple.' },
+      ]),
+    });
+    await appendActiveTurn(db, {
+      sessionUid: 'sess-win-1',
+      role: 'tutor',
+      textContent: 'Nice effort! Say "I finished the report yesterday."',
+    });
+
+    const summaryOutcome = await backend.summarizeSession({
+      sessionUid: 'sess-win-1',
+      unitId: boot1.currentUnit?.id ?? null,
+      startedAtMs: Date.now() - 90_000,
+    });
+    assert.equal(summaryOutcome.summarized, true);
+    assert.equal(summaryOutcome.actionable?.factual_stats.turns_count, 2);
+    assert.equal(summaryOutcome.actionable?.factual_stats.mistakes_logged_count, 1);
+
+    await appendActiveTurn(db, {
+      sessionUid: 'sess-win-local',
+      role: 'user',
+      textContent: 'See you tomorrow!',
+    });
+    await appendActiveTurn(db, {
+      sessionUid: 'sess-win-local',
+      role: 'tutor',
+      textContent: 'See you tomorrow! Keep practicing.',
+    });
+    const localOutcome = await backend.saveLocalSessionSummary({
+      sessionUid: 'sess-win-local',
+      unitId: boot1.currentUnit?.id ?? null,
+      startedAtMs: Date.now() - 60_000,
+    });
+    assert.equal(localOutcome.summarized, true);
+    assert.equal(localOutcome.actionable?.source, 'local');
+
+    backend.dispose();
   });
 });

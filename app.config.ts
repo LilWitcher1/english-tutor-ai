@@ -9,7 +9,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     name: 'English Tutor AI',
     slug: 'english-tutor-ai',
     owner: 'lilwitcher',
-    version: '1.0.0',
+    version: '1.1.0',
     orientation: 'portrait',
     platforms: ['android'],
     scheme: 'englishtutor',

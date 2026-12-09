@@ -6,9 +6,11 @@ import type {
   BaseAccent,
   CEFRLevel,
   CorrectionStrictness,
+  LearningGoal,
   TtsEngine,
   UserProfile,
 } from '../../domain/types';
+import { normalizeLearningGoal } from '../../domain/learningGoals';
 import { normalizeAppThemeId } from '../../theme/themes';
 import type { SqlBindValue, SqlDatabase } from '../types';
 
@@ -38,6 +40,8 @@ interface RawUserProfileRow {
   avatar_enabled: number;
   avatar_style: AvatarStyle;
   app_theme?: AppThemeId;
+  learning_goal?: LearningGoal;
+  subtitles_enabled?: number;
   created_at: string;
   updated_at: string;
 }
@@ -65,6 +69,8 @@ export interface ProfileSettingsPatch {
   avatar_enabled?: boolean;
   avatar_style?: AvatarStyle;
   app_theme?: AppThemeId;
+  learning_goal?: LearningGoal;
+  subtitles_enabled?: boolean;
 }
 
 const MAX_EXTRA_INSTRUCTIONS_LENGTH = 600;
@@ -110,6 +116,8 @@ function mapProfileRow(row: RawUserProfileRow): UserProfile {
     avatar_enabled: row.avatar_enabled !== 0,
     avatar_style: normalizeAvatarStyle(row.avatar_style),
     app_theme: normalizeAppThemeId(row.app_theme),
+    learning_goal: normalizeLearningGoal(row.learning_goal),
+    subtitles_enabled: row.subtitles_enabled !== 0,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -223,6 +231,14 @@ export async function updateProfileSettings(
   if (patch.app_theme !== undefined) {
     assignments.push('app_theme = ?');
     params.push(normalizeAppThemeId(patch.app_theme));
+  }
+  if (patch.learning_goal !== undefined) {
+    assignments.push('learning_goal = ?');
+    params.push(normalizeLearningGoal(patch.learning_goal));
+  }
+  if (patch.subtitles_enabled !== undefined) {
+    assignments.push('subtitles_enabled = ?');
+    params.push(patch.subtitles_enabled ? 1 : 0);
   }
 
   if (assignments.length === 0) {

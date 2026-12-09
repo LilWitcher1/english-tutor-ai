@@ -21,6 +21,10 @@ import type { GeminiModelId } from '../../src/config/env';
 import { useDb } from '../../src/db/DbProvider';
 import { updateProfileSettings } from '../../src/db/repositories/profileRepo';
 import { AVATAR_STYLE_OPTIONS } from '../../src/domain/avatarConfig';
+import {
+  getLearningGoalMeta,
+  LEARNING_GOAL_OPTIONS,
+} from '../../src/domain/learningGoals';
 import type {
   ApiKeyMode,
   AvatarState,
@@ -749,6 +753,52 @@ export default function SettingsScreen() {
               trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
+
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextWrap}>
+              <Text style={styles.switchLabel}>Subtítulos por turno</Text>
+              <Text style={styles.cardSubtitle}>
+                Muestra debajo del diálogo qué dijiste tú y qué respondió el tutor.
+              </Text>
+            </View>
+            <Switch
+              value={profile?.subtitles_enabled ?? true}
+              onValueChange={(val) =>
+                void applyPatch({ subtitles_enabled: val })
+              }
+              trackColor={{ false: colors.border, true: colors.accent }}
+            />
+          </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Objetivo personal y ruta de estudio</Text>
+          <Text style={styles.cardSubtitle}>
+            Activo: {getLearningGoalMeta(profile?.learning_goal).labelEs} · Adapta tu plan diario, ejemplos y roleplays recomendados manteniendo tu nivel {profile?.cefr_level ?? 'A0'}.
+          </Text>
+          <View style={styles.goalList}>
+            {LEARNING_GOAL_OPTIONS.map((opt) => {
+              const active =
+                (profile?.learning_goal ?? 'daily_conversation') === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  style={[styles.goalItem, active && styles.goalItemActive]}
+                  onPress={() => void applyPatch({ learning_goal: opt.id })}
+                >
+                  <Text
+                    style={[
+                      styles.goalItemTitle,
+                      active && styles.segmentTextActive,
+                    ]}
+                  >
+                    {opt.labelEs}
+                  </Text>
+                  <Text style={styles.cardSubtitle}>{opt.descriptionEs}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
 
         <View style={styles.card}>
@@ -1378,6 +1428,27 @@ const createStyles = (colors: ThemeColors) =>
   demoPillText: {
     color: colors.textSecondary,
     fontSize: 11,
+    fontWeight: '700',
+  },
+  goalList: {
+    gap: 8,
+    marginTop: 4,
+  },
+  goalItem: {
+    backgroundColor: colors.bg,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+    gap: 2,
+  },
+  goalItemActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  goalItemTitle: {
+    color: colors.textPrimary,
+    fontSize: 13,
     fontWeight: '700',
   },
 });

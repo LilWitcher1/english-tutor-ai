@@ -16,10 +16,23 @@ import {
   type GeminiTtsModelId,
 } from '../config/envCore';
 import { ensurePlayableWavBase64 } from './audioUtils';
-import type { BaseAccent } from '../domain/types';
+import {
+  getAvatarStyleMeta,
+  getOtherAvatarNames,
+} from '../domain/avatarConfig';
+import {
+  buildCustomRoleplayScenarioFromGenerated,
+  validateCustomRoleplayDraft,
+  type CustomRoleplayDraftInput,
+} from '../domain/customRoleplay';
+import { getLearningGoalMeta } from '../domain/learningGoals';
+import { extractSessionFacts } from '../domain/sessionSummaryHelpers';
+import type { AvatarStyle, BaseAccent, LearningGoal } from '../domain/types';
 import { logApiUsage } from '../db/repositories/usageRepo';
 import type { SqlDatabase } from '../db/types';
 import {
+  CUSTOM_ROLEPLAY_GEN_RESPONSE_SCHEMA,
+  CustomRoleplayGenZodSchema,
   EXPLAIN_ANSWER_RESPONSE_SCHEMA,
   ExplainAnswerZodSchema,
   HEALTH_CHECK_RESPONSE_SCHEMA,
@@ -776,14 +789,15 @@ export class GeminiService {
     const systemInstruction = buildTutorSystemInstruction(packet);
     const isChallenge = packet.unidad_en_curso.challenge_mode;
     const isReview = packet.modo_practica === 'unit_review';
+    const tutorName = packet.preferencias_tutor.tutor_name;
     const prompt = [
       'Start the voice session automatically now.',
-      'Greet the student naturally in English according to nivel_actual and base_accent.',
+      `Greet the student naturally in English as ${tutorName} (matching your visible profile avatar) according to nivel_actual and base_accent.`,
       'Propose 3 authentic multi-word native conversational chunks/collocations in "session_chunks" (never isolated words) suited to unidad_en_curso and nivel_actual.',
       isReview
         ? `GUIDED REVIEW MODE (${packet.unidad_en_curso.id}, level ${packet.nivel_actual}): Start Turn 1 of a ${packet.review_state?.min_turns ?? 5}-${packet.review_state?.max_turns ?? 6} turn review session strictly calibrated to level ${packet.nivel_actual} (NOT a single-question recap). Briefly welcome the student back to "${packet.unidad_en_curso.title}" and ask Question 1 covering its core grammar/vocabulary.`
         : isChallenge
-          ? 'CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.'
+          ? `CHALLENGE MODE ACTIVE: Adopt your everyday TBLT Roleplay character immediately as ${tutorName} in tutor_reply_en, fill "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), and present Turn 1 of the 6-8 turn mission.`
           : 'Briefly reference resumen_ultima_sesion or steer naturally toward one hidden target in errores_objetivo_silenciosos_mistake_bank WITHOUT announcing it explicitly, and ask an inviting opening question centered on unidad_en_curso.',
       'Choose a warm "tutor_emotion" (usually "happy", "encouraging", or "playful").',
       'For this greeting turn: set transcription_user="", has_errors=false, corrections=[], pronunciation_feedback="", pronunciation_tip=null, uk_difference=null, turn_8_mini_summary=null, chunks_used_correctly=[], drill_turn_passed=null, unit_progress_delta=0, unit_mastered=false, mini_challenge_score=0, resolved_mistake_ids=[].',
@@ -1105,20 +1119,41 @@ export class GeminiService {
   async generateSessionSummary(params: {
     unit: CurriculumUnit | null;
     cefrLevel: CEFRLevel;
+    learningGoal?: LearningGoal;
     turns: readonly ActiveSessionTurn[];
     durationSeconds: number;
     modelOverride?: GeminiModelId;
   }): Promise<GeminiCallResult<GeneratedSessionSummary>> {
+    const facts = extractSessionFacts(params.turns, params.durationSeconds);
     const transcript = params.turns
       .slice(-16)
       .map((t) => `${t.role === 'user' ? 'Student' : 'Tutor'}: ${t.text_content}`)
       .join('\n');
 
+    const correctionsText =
+      facts.logged_review_items.length > 0
+        ? facts.logged_review_items
+            .map((r) => `- ${r.item} (${r.reason_es})`)
+            .join('\n')
+        : 'Ninguna corrección registrada en JSON.';
+
+    const goalLabel = params.learningGoal
+      ? getLearningGoalMeta(params.learningGoal).labelEs
+      : 'Conversación cotidiana';
+
     const prompt = [
-      `Nivel MCER: ${params.cefrLevel}.`,
+      `Nivel MCER: ${params.cefrLevel}. Objetivo del alumno: ${goalLabel}.`,
       `Unidad practicada: ${params.unit ? `${params.unit.id} ${params.unit.title}` : 'Práctica general'}.`,
-      `Duración: ${params.durationSeconds} segundos.`,
-      'Resume en español (máximo 100 palabras en summary_text) qué practicó el alumno, qué entendió bien y qué quedó pendiente para la próxima sesión.',
+      `Duración real: ${params.durationSeconds} segundos · Turnos alumno: ${facts.user_turns_count}.`,
+      'Devuelve un resumen accionable en español basado SOLO en esta sesión (PROHIBIDO inventar notas o porcentajes numéricos):',
+      '- summary_text: resumen breve (<= 90 palabras).',
+      '- understood_well & strengths_es (1-3 logros concretos que hizo bien).',
+      '- pending_topics & improvements_es (1-2 aspectos concretos a mejorar).',
+      '- review_items (hasta 4 errores reales o expresiones clave que convenga repasar).',
+      '- next_session_recommendation_es: 1 recomendación sencilla para la próxima sesión.',
+      '',
+      'Correcciones ya registradas:',
+      correctionsText,
       '',
       'Transcripción:',
       transcript || '(Sesión sin turnos registrados)',
@@ -1130,22 +1165,84 @@ export class GeminiService {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       responseSchema: SESSION_SUMMARY_RESPONSE_SCHEMA,
       zodSchema: SessionSummaryResponseZodSchema,
-      maxOutputTokens: 450,
+      maxOutputTokens: 750,
     });
+  }
+
+  async generateCustomRoleplay(params: {
+    draft: CustomRoleplayDraftInput;
+    cefrLevel: CEFRLevel;
+    baseAccent: BaseAccent;
+    learningGoal?: LearningGoal;
+    modelOverride?: GeminiModelId;
+  }): Promise<GeminiCallResult<RoleplayScenario>> {
+    const validation = validateCustomRoleplayDraft(
+      params.draft,
+      params.cefrLevel,
+      params.baseAccent
+    );
+    if (!validation.valid) {
+      throw new Error(validation.errorEs ?? 'Datos del roleplay incompletos.');
+    }
+    const normalized = validation.normalized;
+    const goalMeta = getLearningGoalMeta(params.learningGoal);
+
+    const prompt = [
+      'Design a complete, practical, natural spoken English roleplay scenario in JSON for a Spanish-speaking learner.',
+      `Student CEFR level: ${normalized.cefrHint}. Accent: ${normalized.accent}. Tone: ${normalized.tone}. Category: ${normalized.category}.`,
+      `Student long-term learning goal: ${goalMeta.labelEs}.`,
+      `Context requested by user (ES): ${normalized.contextEs}`,
+      `Learner goal in scene (ES): ${normalized.userGoalEs}`,
+      `Interlocutor requested by user (ES): ${normalized.interlocutorEs}`,
+      'Requirements:',
+      '- Give the character a realistic English first name matching the requested interlocutor & accent (e.g. Hannah, Oliver, Rachel, David) and put "You are <name>, ..." in personality_prompt_en.',
+      '- Make key_vocab 4 to 6 high-value English words or multi-word phrases likely to arise naturally in this exact scene, each with accurate Spanish translation_es.',
+      '- Keep all Spanish user-facing fields (title_es, subtitle_es, user_goal_es, role_title_es, tagline_es, humor_style_es) clear and natural.',
+    ].join('\n');
+
+    const res = await this.executeWithFallback({
+      callType: 'tutor_turn',
+      model: params.modelOverride,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      responseSchema: CUSTOM_ROLEPLAY_GEN_RESPONSE_SCHEMA,
+      zodSchema: CustomRoleplayGenZodSchema,
+      maxOutputTokens: 950,
+    });
+
+    const id = `custom_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
+    const scenario = buildCustomRoleplayScenarioFromGenerated({
+      id,
+      draft: normalized,
+      generated: res.data,
+    });
+
+    return {
+      data: scenario,
+      keyTier: res.keyTier,
+      model: res.model,
+      usage: res.usage,
+    };
   }
 
   private buildScenarioRoleplaySystemInstruction(params: {
     scenario: RoleplayScenario;
     cefrLevel: CEFRLevel;
     extraInstructions?: string;
+    tutorAvatarStyle?: AvatarStyle;
   }): string {
     const { scenario, cefrLevel } = params;
+    const tutorMeta = getAvatarStyleMeta(params.tutorAvatarStyle ?? 'alex');
     const vocabList = scenario.keyVocab
       .map((v) => `${v.word} (${v.translationEs})`)
       .join(', ');
 
     return [
       scenario.character.personalityPromptEn,
+      `VISIBLE PROFILE AVATAR IN THIS CHAT: The learner sees your miniature/profile picture as "${scenario.character.name}" (${scenario.character.roleTitleEs}, gender: ${scenario.character.gender === 'F' ? 'female' : 'male'}).`,
+      `STRICT AVATAR IDENTITY RULE: In every in-character turn ("is_coaching_pause"=false), ALWAYS stay 100% consistent with your visible profile name "${scenario.character.name}" when greeting, introducing yourself, or answering "what's your name?" — NEVER use another character's name or switch names. If you briefly pause the role ("is_coaching_pause"=true), stay transparent as ${scenario.character.name} stepping out of character to coach (and if asked about the app's main tutor, their name is ${tutorMeta.name}).`,
       `SCENARIO SETTING: ${scenario.openingContextEn}`,
       `LEARNER MISSION (ES): ${scenario.userGoalEs}`,
       `CHARACTER ACCENT: ${scenario.character.accent} · HUMOR STYLE: ${scenario.character.humorStyleEs}`,
@@ -1153,12 +1250,12 @@ export class GeminiService {
       `SCENARIO VOCABULARY TARGET: ${vocabList}`,
       '',
       'STRICT RULES:',
-      '1. Stay 100% in character inside "bot_reply_en" (2-4 relaxed spoken sentences with gentle humor when natural). Never lecture about grammar inside "bot_reply_en".',
-      '2. In "bot_reply_es_hint", write the complete faithful Spanish translation of EVERY sentence in "bot_reply_en".',
+      '1. NORMAL FLOW vs FLEXIBLE COACHING PAUSE (CRITICAL): By default, stay smoothly in character inside "bot_reply_en" (2-4 relaxed spoken sentences with gentle humor when natural) and set "is_coaching_pause"=false. HOWEVER, if the learner steps out of the scene (in Spanish or English) to ask how to pronounce or intonate something, how to say something naturally, why a phrase works a certain way, OR explicitly asks you to evaluate their pronunciation/audio/phrase: IMMEDIATELY PAUSE the character and answer directly as a warm bilingual coach! Set "is_coaching_pause"=true, give clear English example sentences in "bot_reply_en" (and invite them to retry or resume the scene), write the FULL clear Spanish explanation with syllable stress/phonetic tips in "bot_reply_es_hint", and fill "pronunciation_tip" with concrete phonetic/intonation advice.',
+      '2. In "bot_reply_es_hint", write the complete faithful Spanish translation of EVERY sentence in "bot_reply_en" (or the full Spanish coaching explanation + translation when "is_coaching_pause"=true).',
       '3. In "vocab_highlights", return up to 6 key English words or expressions from SCENARIO VOCABULARY TARGET (or super useful conversational idioms) that appear VERBATIM inside your "bot_reply_en", with natural Spanish translation.',
-      '4. If the learner sent audio, transcribe it verbatim in "transcription_user".',
+      '4. If the learner sent audio, transcribe it verbatim in "transcription_user". When the audio contains noticeable Spanish-speaker pronunciation/intonation pitfalls or when the learner asks for evaluation, summarize practical guidance in "pronunciation_tip".',
       '5. For any grammar, vocabulary, or phrasing errors in "transcription_user": set "has_errors"=true and fill "word_corrections" with the EXACT wrong word(s)/substring inside "transcription_user" ("wrong"), how it should be said naturally ("right"), and a concise Spanish "explanation_es" — so the UI can underline the exact wrong words directly inside the learner bubble.',
-      '6. Advance "mission_progress" realistically from 0 to 100 across up to 6 turns. Set "mission_completed"=true when the learner solves the mission naturally or reaches the final turn, and fill "completion_feedback_es" in Spanish.',
+      '6. Advance "mission_progress" realistically from 0 to 100 across up to 6 turns (HOLD "mission_progress" steady and keep "mission_completed"=false while "is_coaching_pause"=true so coaching pauses never waste the scene). Set "mission_completed"=true when the learner solves the mission naturally or reaches the final normal turn, and fill "completion_feedback_es" in Spanish.',
       params.extraInstructions?.trim()
         ? `EXTRA USER PREFERENCES: ${params.extraInstructions.trim()}`
         : '',
@@ -1171,17 +1268,19 @@ export class GeminiService {
     scenario: RoleplayScenario;
     cefrLevel: CEFRLevel;
     extraInstructions?: string;
+    tutorAvatarStyle?: AvatarStyle;
     modelOverride?: GeminiModelId;
   }): Promise<GeminiCallResult<RoleplayTurnResponse>> {
     const systemInstruction = this.buildScenarioRoleplaySystemInstruction({
       scenario: params.scenario,
       cefrLevel: params.cefrLevel,
       extraInstructions: params.extraInstructions,
+      tutorAvatarStyle: params.tutorAvatarStyle,
     });
     const prompt = [
       `Start Turn 1/${params.scenario.maxTurns} of the interactive roleplay as ${params.scenario.character.name}.`,
       'Greet the learner in character with relaxed humor, set the scene, include 2-3 words from SCENARIO VOCABULARY TARGET naturally in "bot_reply_en" (and list them in "vocab_highlights"), and end with an engaging opening line.',
-      'Set transcription_user="", has_errors=false, word_corrections=[], corrections=[], mission_progress=10, mission_completed=false, completion_feedback_es=null.',
+      'Set transcription_user="", has_errors=false, word_corrections=[], corrections=[], pronunciation_tip=null, is_coaching_pause=false, mission_progress=10, mission_completed=false, completion_feedback_es=null.',
     ].join(' ');
 
     return this.executeWithFallback({
@@ -1207,12 +1306,14 @@ export class GeminiService {
       durationMs?: number;
     };
     extraInstructions?: string;
+    tutorAvatarStyle?: AvatarStyle;
     modelOverride?: GeminiModelId;
   }): Promise<GeminiCallResult<RoleplayTurnResponse>> {
     const systemInstruction = this.buildScenarioRoleplaySystemInstruction({
       scenario: params.scenario,
       cefrLevel: params.cefrLevel,
       extraInstructions: params.extraInstructions,
+      tutorAvatarStyle: params.tutorAvatarStyle,
     });
 
     const mappedHistory: ActiveSessionTurn[] = params.history
@@ -1231,8 +1332,8 @@ export class GeminiService {
 
     const isFinalTurn = params.turnNumber >= params.scenario.maxTurns;
     const contextCue = isFinalTurn
-      ? `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns} — FINAL TURN]: React in character, wrap up the scene smoothly with humor, set mission_progress=100, mission_completed=true, and write a warm personalized summary in completion_feedback_es.`
-      : `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns}]: React dynamically in character, include scenario vocabulary inside bot_reply_en + vocab_highlights, highlight exact wrong substrings of transcription_user in word_corrections, and update mission_progress (target ~${Math.min(90, params.turnNumber * 16)}).`;
+      ? `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns} — FINAL TURN]: React in character, wrap up the scene smoothly with humor, set mission_progress=100, mission_completed=true, and write a warm personalized summary in completion_feedback_es — UNLESS the learner is asking a coaching/pronunciation/usage/evaluation question (in which case pause character, set is_coaching_pause=true, keep mission_completed=false, and answer/evaluate directly).`
+      : `[ROLEPLAY TURN ${params.turnNumber}/${params.scenario.maxTurns}]: React dynamically in character (is_coaching_pause=false), include scenario vocabulary inside bot_reply_en + vocab_highlights, highlight exact wrong substrings of transcription_user in word_corrections, and update mission_progress (target ~${Math.min(90, params.turnNumber * 16)}). If the learner asks a direct pronunciation/intonation/usage question or asks to evaluate a phrase/audio, set is_coaching_pause=true, answer/evaluate directly, and hold mission_progress steady.`;
 
     const contents = buildSlidingWindowContents(mappedHistory, {
       text: params.text,
@@ -1306,10 +1407,13 @@ export class GeminiService {
       durationMs?: number;
     };
     extraInstructions?: string;
+    tutorAvatarStyle?: AvatarStyle;
     modelOverride?: GeminiModelId;
   }): Promise<GeminiCallResult<StoryReflectionResponse>> {
+    const tutorMeta = getAvatarStyleMeta(params.tutorAvatarStyle ?? 'alex');
+    const otherNames = getOtherAvatarNames(tutorMeta.id);
     const promptHeader = [
-      'You are Maya, a warm, relaxed English tutor reacting to a learner who just finished a funny mini-story.',
+      `You are ${tutorMeta.name} (${tutorMeta.taglineEs}), a warm, relaxed English tutor matching the learner's visible profile avatar "${tutorMeta.name}", reacting to a learner who just finished a funny mini-story. Always stay consistent with the name ${tutorMeta.name} if asked your name (never call yourself ${otherNames.join(' or ')}).`,
       `Story: "${params.story.titleEn}" (${params.story.cefrLevel}). Summary hint: ${params.story.teaserEs}`,
       `Question asked: "${params.story.reflectionPromptEn}"`,
       `Learner CEFR Level: ${params.cefrLevel}.`,
@@ -1320,6 +1424,7 @@ export class GeminiService {
       '1. If audio is present, transcribe it verbatim in transcription_user; if text is given, copy it to transcription_user.',
       '2. Reply warmly with light humor in 2-3 natural English sentences ("reply_en") and put its complete Spanish translation in "reply_es".',
       '3. Mark up to 4 useful words/phrases from "reply_en" in "vocab_highlights" and any wrong substrings from "transcription_user" in "word_corrections".',
+      '4. FLEXIBLE COACHING: If the learner asks a direct question (in Spanish or English) about pronunciation, intonation, how to say something naturally, or explicitly asks you to evaluate their spoken/written English, answer and evaluate directly first (give clear spoken model sentences in "reply_en" and full practical phonetic/usage explanations in Spanish inside "reply_es").',
       params.text ? `Learner written answer: "${params.text}"` : '',
     ]
       .filter(Boolean)

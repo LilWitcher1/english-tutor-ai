@@ -1,5 +1,6 @@
+import { getAvatarStyleMeta } from './avatarConfig';
 import type { RoleplayMission, SessionChunkItem } from './tutorSchemas';
-import type { CurriculumUnit } from './types';
+import type { AvatarStyle, CurriculumUnit } from './types';
 
 export const CHUNK_GOAL_TARGET = 2;
 export const ROLEPLAY_MIN_TURNS = 6;
@@ -93,10 +94,15 @@ function defaultPersonaForUnit(unit: CurriculumUnit): string {
 }
 
 export function buildDefaultRoleplayMission(
-  unit: CurriculumUnit
+  unit: CurriculumUnit,
+  avatarStyle?: AvatarStyle
 ): RoleplayMission {
+  const basePersona = defaultPersonaForUnit(unit);
+  const tutorPersona = avatarStyle
+    ? `${getAvatarStyleMeta(avatarStyle).name} · ${basePersona}`
+    : basePersona;
   return {
-    tutor_persona: defaultPersonaForUnit(unit),
+    tutor_persona: tutorPersona,
     user_mission_es: `Roleplay práctico (${ROLEPLAY_MIN_TURNS}–${ROLEPLAY_MAX_TURNS} turnos) sobre "${unit.title}": ${unit.mini_challenge_prompt}`,
     success_criteria_es: `Resuelve la situación en inglés usando lo aprendido en ${unit.id} antes del turno ${ROLEPLAY_MAX_TURNS} (puntuación >= 80/100).`,
   };

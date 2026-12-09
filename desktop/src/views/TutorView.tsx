@@ -1,4 +1,5 @@
 import {
+  Captions,
   Ear,
   Eye,
   EyeOff,
@@ -25,7 +26,8 @@ import {
   REVIEW_MAX_TURNS,
   ROLEPLAY_MAX_TURNS,
 } from '../../../src/domain/acquisitionHelpers';
-import { resolveAvatarState } from '../../../src/domain/avatarConfig';
+import { getAvatarStyleMeta, resolveAvatarState } from '../../../src/domain/avatarConfig';
+import type { DailyPlanStep } from '../../../src/domain/dailyPlanEngine';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
@@ -41,12 +43,14 @@ import type {
   TutorCorrection,
 } from '../../../src/domain/tutorSchemas';
 import type {
+  ActionableSessionSummary,
   ChatHistoryEntry,
   CurriculumUnit,
   MistakeRecord,
   TutorEmotion,
 } from '../../../src/domain/types';
 import { ChunksGoalBar } from '../components/ChunksGoalBar';
+import { DailyPlanCard } from '../components/DailyPlanCard';
 import { DesktopAvatar } from '../components/DesktopAvatar';
 import { ExplainAnswerPanel } from '../components/ExplainAnswerPanel';
 import { FeedbackCard } from '../components/FeedbackCard';
@@ -55,6 +59,8 @@ import {
   InteractiveUserText,
 } from '../components/InteractiveBubbleText';
 import { MissionCard } from '../components/MissionCard';
+import { SessionSummaryModal } from '../components/SessionSummaryModal';
+import { TurnSubtitlesBar } from '../components/TurnSubtitlesBar';
 import {
   DesktopAudioRecorder,
   formatRecordingDuration,
@@ -130,6 +136,9 @@ interface TutorViewProps {
   pendingDrillMistakeId: number | null;
   pendingReviewUnitId: string | null;
   onClearPendingLaunch: () => void;
+  onOpenRoleplay: (scenarioId?: string) => void;
+  onOpenStory: (storyId?: string) => void;
+  onOpenPronunciation: () => void;
   onOpenSetup: () => void;
   onOpenPlacement: () => void;
 }
@@ -163,6 +172,9 @@ export function TutorView({
   pendingDrillMistakeId,
   pendingReviewUnitId,
   onClearPendingLaunch,
+  onOpenRoleplay,
+  onOpenStory,
+  onOpenPronunciation,
   onOpenSetup,
   onOpenPlacement,
 }: TutorViewProps) {
@@ -211,15 +223,20 @@ export function TutorView({
     useState<ShadowingEvalResponse | null>(null);
   const [shadowingTextVisible, setShadowingTextVisible] = useState(false);
 
-  const [captureMode, setCaptureMode] = useState<'tap' | 'hold'>('tap');
+  const [captureMode, setCaptureMode] = useState<'tap' | 'hold'>('hold');
   const [recTarget, setRecTarget] = useState<'chat' | 'shadowing' | null>(null);
   const [recStatus, setRecStatus] = useState<DesktopRecordingStatus>({
     durationMs: 0,
     level: 0,
   });
+  const [summaryModalOpen, setSummaryModalOpen] = useState(false);
+  const [summaryData, setSummaryData] =
+    useState<ActionableSessionSummary | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
 
   const sessionStartedAtRef = useRef(Date.now());
   const autoGreetAttemptedRef = useRef(bootstrap.todayHistory.length > 0);
+  const holdPressedRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const prevCountRef = useRef(messages.length);
   const recorderRef = useRef(new DesktopAudioRecorder());
@@ -332,6 +349,22 @@ export function TutorView({
       profile.tts_engine,
       profile.tts_voice_id,
     ]
+  );
+
+  const speakQuickPhrase = useCallback(
+    (phrase: string) => {
+      const clean = phrase.trim();
+      if (!clean) return;
+      setLoadingTtsId(null);
+      setPlayingTtsId(null);
+      void speakTutorText(clean, {
+        rate: profile.speech_rate,
+        language: profile.base_accent,
+        engine: 'local_speech',
+        localVoiceId: profile.tts_voice_id,
+      });
+    },
+    [profile.base_accent, profile.speech_rate, profile.tts_voice_id]
   );
 
   const playUserClip = useCallback(
@@ -621,13 +654,14 @@ export function TutorView({
         turnNumberInSession: turnInWindow,
       });
 
-      if (isReviewActive) {
+      const isPause = Boolean(res.response.is_coaching_pause);
+      if (isReviewActive && !isPause) {
         setReviewTurn((t) => Math.min(REVIEW_MAX_TURNS, t + 1));
       }
 
       setUsedChunks(res.updatedUsedChunks);
       if (res.roleplayMission) setRoleplayMission(res.roleplayMission);
-      if (isChallengeActive) {
+      if (isChallengeActive && !isPause) {
         setRoleplayTurn((t) => Math.min(ROLEPLAY_MAX_TURNS, t + 1));
       }
 
@@ -645,7 +679,8 @@ export function TutorView({
       }
 
       const tutorTurn: ChatTurnItem = {
-        ...mapEntryToTurn(res.tutorHistoryEntry, !audioFirst),
+        ...mapEntryToTurn(res.tutorHistoryEntry, !audioFirst || isPause),
+        ...(isPause ? { revealedTranslation: true } : {}),
         vocabHighlights: res.response.vocab_highlights,
       };
       setMessages((prev) => [
@@ -684,7 +719,8 @@ export function TutorView({
       } else if (res.progressOutcome.challengeUnlocked && !isChallengeActive) {
         setRoleplayTurn(1);
         setRoleplayMission(
-          res.roleplayMission ?? buildDefaultRoleplayMission(activeUnit)
+          res.roleplayMission ??
+            buildDefaultRoleplayMission(activeUnit, profile.avatar_style)
         );
         banners.push('🎯 ¡75/100 alcanzado! Activado Roleplay final.');
       }
@@ -761,8 +797,14 @@ export function TutorView({
         onStatus: setRecStatus,
         onMaxDurationReached: () => void handleStopRecording(target),
       });
+      if (target === 'chat' && captureMode === 'hold' && !holdPressedRef.current) {
+        await recorderRef.current.cancelRecording();
+        setRecTarget(null);
+        return;
+      }
       setRecTarget(target);
     } catch (err) {
+      holdPressedRef.current = false;
       setRecTarget(null);
       setErrorBanner(
         err instanceof Error
@@ -774,6 +816,7 @@ export function TutorView({
 
   const handleStopRecording = async (targetOverride?: 'chat' | 'shadowing') => {
     const target = targetOverride ?? recTarget;
+    holdPressedRef.current = false;
     if (!recorderRef.current.isRecording) {
       setRecTarget(null);
       return;
@@ -795,6 +838,7 @@ export function TutorView({
   };
 
   const handleCancelRecording = async () => {
+    holdPressedRef.current = false;
     await recorderRef.current.cancelRecording();
     setRecTarget(null);
   };
@@ -894,6 +938,9 @@ export function TutorView({
 
   const handleSummarize = async () => {
     if (busy || messages.length < 2) return;
+    setSummaryModalOpen(true);
+    setSummaryError(null);
+    setSummaryData(null);
     setActiveAction('summarize');
     setErrorBanner(null);
     try {
@@ -905,17 +952,100 @@ export function TutorView({
       setSessionUid(res.newSessionUid);
       sessionStartedAtRef.current = Date.now();
       onBootstrapChange(res.bootstrap);
-      setStatusBanner(
-        res.summarized
-          ? 'Resumen guardado. Tu conversación completa sigue intacta aquí y en Historial.'
-          : 'Se necesitan al menos 2 turnos en esta ronda para resumir.'
-      );
+      if (res.summarized && res.actionable) {
+        setSummaryData(res.actionable);
+        setStatusBanner(
+          'Resumen accionable guardado. Tu conversación completa sigue intacta aquí y en Historial.'
+        );
+      } else {
+        setSummaryModalOpen(false);
+        setStatusBanner(
+          'Se necesitan al menos 2 turnos en esta ronda para resumir.'
+        );
+      }
     } catch (err) {
-      setErrorBanner(
+      setSummaryError(
         err instanceof Error ? err.message : 'No se pudo generar el resumen.'
       );
     } finally {
       setActiveAction(null);
+    }
+  };
+
+  const handleSaveLocalSummaryFallback = async () => {
+    setActiveAction('summarize');
+    setSummaryError(null);
+    try {
+      const res = await window.tutorApi.saveLocalSessionSummary({
+        sessionUid,
+        unitId: activeUnit?.id ?? null,
+        startedAtMs: sessionStartedAtRef.current,
+      });
+      setSessionUid(res.newSessionUid);
+      sessionStartedAtRef.current = Date.now();
+      onBootstrapChange(res.bootstrap);
+      if (res.summarized && res.actionable) {
+        setSummaryData(res.actionable);
+      }
+    } catch (err) {
+      setSummaryError(
+        err instanceof Error ? err.message : 'No se pudo guardar el resumen local.'
+      );
+    } finally {
+      setActiveAction(null);
+    }
+  };
+
+  const handleToggleSubtitles = async () => {
+    const next = await window.tutorApi.updateProfile({
+      subtitles_enabled: !profile.subtitles_enabled,
+    });
+    onBootstrapChange(next);
+  };
+
+  const handleToggleDailyPlanStep = async (stepId: string) => {
+    const next = await window.tutorApi.toggleDailyPlanStep({
+      dayKey: bootstrap.dailyPlan.dayKey,
+      stepId,
+    });
+    onBootstrapChange(next);
+  };
+
+  const handleLaunchDailyStep = (step: DailyPlanStep) => {
+    switch (step.type) {
+      case 'pronunciation':
+        onOpenPronunciation();
+        break;
+      case 'roleplay':
+        onOpenRoleplay(step.targetParams.scenarioId);
+        break;
+      case 'story':
+        onOpenStory(step.targetParams.storyId);
+        break;
+      case 'mistake_drill':
+        if (step.targetParams.mistakeId) {
+          void startDrill(step.targetParams.mistakeId);
+        }
+        break;
+      case 'shadowing':
+        if (!shadowingOpen) void handleStartShadowing();
+        break;
+      case 'unit_review':
+        if (step.targetParams.unitId) {
+          void startSession(step.targetParams.unitId);
+        }
+        break;
+      case 'tutor_conversation':
+      default:
+        if (messages.length === 0) {
+          void startSession(null);
+        } else {
+          scrollContainerRef.current?.scrollTo({
+            top: scrollContainerRef.current.scrollHeight,
+            behavior: 'smooth',
+          });
+        }
+        break;
     }
   };
 
@@ -1073,7 +1203,7 @@ export function TutorView({
                   ) : (
                     <Save size={14} color="var(--warning)" />
                   )}
-                  {activeAction === 'summarize' ? 'Resumiendo...' : 'Resumir'}
+                  {activeAction === 'summarize' ? 'Finalizando...' : 'Finalizar sesión'}
                 </button>
               ) : null}
 
@@ -1115,6 +1245,12 @@ export function TutorView({
         </div>
 
         <div className="chat-scroll stack-sm" ref={scrollContainerRef}>
+        <DailyPlanCard
+          plan={bootstrap.dailyPlan}
+          onStartStep={handleLaunchDailyStep}
+          onToggleStep={(stepId) => void handleToggleDailyPlanStep(stepId)}
+        />
+
         {!envStatus.configured ? (
           <div className="card stack-xs">
             <strong>Configura tu clave API primero</strong>
@@ -1307,6 +1443,7 @@ export function TutorView({
                     translationEs: c.meaning_es,
                     noteEs: c.example_en,
                   }))}
+                  onSpeakPhrase={speakQuickPhrase}
                 />
               ) : (
                 <InteractiveUserText
@@ -1519,8 +1656,42 @@ export function TutorView({
         </div>
       ) : null}
 
+        {(() => {
+          const lastUserTurn = [...messages]
+            .reverse()
+            .find((m) => m.role === 'user');
+          const lastTutorTurn = [...messages]
+            .reverse()
+            .find((m) => m.role === 'tutor');
+          const tutorDisplayName = getAvatarStyleMeta(profile.avatar_style).name;
+          return (
+            <TurnSubtitlesBar
+              enabled={profile.subtitles_enabled}
+              speakerLabel={tutorDisplayName}
+              tutorLabel={tutorDisplayName}
+              lastUserText={lastUserTurn?.textEn ?? null}
+              lastBotText={
+                lastTutorTurn
+                  ? lastTutorTurn.revealedText
+                    ? lastTutorTurn.textEn
+                    : 'Audio reproducido (pulsa "Ver texto" para mostrar subtítulo en inglés)'
+                  : null
+              }
+              lastBotTranslationEs={
+                lastTutorTurn?.revealedTranslation
+                  ? lastTutorTurn.textEsHint ?? null
+                  : null
+              }
+              isRecording={recTarget === 'chat'}
+              isTranscribing={activeAction === 'send'}
+              isBotSpeaking={isSpeaking}
+              onToggleEnabled={() => void handleToggleSubtitles()}
+            />
+          );
+        })()}
+
       <div className="tutor-footer stack-xs">
-        <div className="row gap-sm">
+        <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
           <button
             type="button"
             className="btn-ghost-sm"
@@ -1556,11 +1727,26 @@ export function TutorView({
               setCaptureMode((m) => (m === 'tap' ? 'hold' : 'tap'))
             }
           >
-            {captureMode === 'tap' ? 'Modo mic: Tocar' : 'Modo mic: Mantener'}
+            {captureMode === 'hold'
+              ? 'Voz: Pulsar para hablar'
+              : 'Voz: Tocar ON/OFF'}
+          </button>
+
+          <button
+            type="button"
+            className={`btn-ghost-sm ${profile.subtitles_enabled ? 'active' : ''}`}
+            onClick={() => void handleToggleSubtitles()}
+          >
+            <Captions size={14} />
+            Subtítulos: {profile.subtitles_enabled ? 'ON' : 'OFF'}
           </button>
         </div>
 
-        {recTarget === 'chat' ? (
+        <div className="muted tiny">
+          Micrófono cerrado por defecto · Solo graba cuando lo activas y envía tu audio a Gemini al enviarlo.
+        </div>
+
+        {recTarget === 'chat' && captureMode === 'tap' ? (
           <div className="recording-bar row-between gap-sm">
             <div className="row gap-sm" style={{ flex: 1 }}>
               <span className="rec-dot" />
@@ -1595,19 +1781,45 @@ export function TutorView({
         ) : (
             <div className="row gap-sm">
               {captureMode === 'hold' ? (
-                <button
-                  type="button"
-                  className="btn btn-mic-hero"
-                  disabled={busy}
-                  onMouseDown={() => void handleStartRecording('chat')}
-                  onMouseUp={() => {
-                    if (recorderRef.current.isRecording) {
-                      void handleStopRecording('chat');
-                    }
-                  }}
-                >
-                  <Mic size={17} /> Mantén pulsado
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={`btn ${
+                      recTarget === 'chat' ? 'btn-danger' : 'btn-mic-hero'
+                    }`}
+                    disabled={busy}
+                    onPointerDown={(e) => {
+                      if (busy || recTarget !== null) return;
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      holdPressedRef.current = true;
+                      void handleStartRecording('chat');
+                    }}
+                    onPointerUp={() => {
+                      holdPressedRef.current = false;
+                      if (recorderRef.current.isRecording) {
+                        void handleStopRecording('chat');
+                      }
+                    }}
+                    onPointerCancel={() => {
+                      holdPressedRef.current = false;
+                      void handleCancelRecording();
+                    }}
+                  >
+                    <Mic size={17} />
+                    {recTarget === 'chat'
+                      ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
+                      : 'Mantén pulsado'}
+                  </button>
+                  {recTarget === 'chat' ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => void handleCancelRecording()}
+                    >
+                      Cancelar
+                    </button>
+                  ) : null}
+                </>
               ) : (
                 <button
                   type="button"
@@ -1652,6 +1864,19 @@ export function TutorView({
             </div>
           )}
         </div>
+
+        <SessionSummaryModal
+          open={summaryModalOpen}
+          summary={summaryData}
+          errorMessage={summaryError}
+          busy={activeAction === 'summarize'}
+          onRetryGemini={() => void handleSummarize()}
+          onSaveLocalFallback={() => void handleSaveLocalSummaryFallback()}
+          onClose={() => {
+            setSummaryModalOpen(false);
+            setSummaryError(null);
+          }}
+        />
       </div>
 
       {showAside ? (
@@ -1714,7 +1939,10 @@ export function TutorView({
 
           {isChallengeActive && activeUnit ? (
             <MissionCard
-              mission={roleplayMission ?? buildDefaultRoleplayMission(activeUnit)}
+              mission={
+                roleplayMission ??
+                buildDefaultRoleplayMission(activeUnit, profile.avatar_style)
+              }
               currentTurn={roleplayTurn}
               maxTurns={ROLEPLAY_MAX_TURNS}
             />

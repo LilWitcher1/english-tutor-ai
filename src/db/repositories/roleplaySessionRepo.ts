@@ -20,6 +20,8 @@ export interface PersistedRoleplayMessage {
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
   corrections: TutorCorrection[];
+  pronunciationTip?: string | null;
+  isCoachingPause?: boolean;
   explanation?: ExplainAnswerResponse;
 }
 

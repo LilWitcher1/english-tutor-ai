@@ -36,28 +36,25 @@ afterEach(() => {
 });
 
 describe('Phase 14 — Multi-Theme System, SQLite V10 & Backup Sync (100% offline)', () => {
-  it('defines oscuro as default and exposes all 5 Stitch + Classic Old themes cleanly', () => {
+  it('defines oscuro as default, exposes the 2 Stitch themes (oscuro & claro), and normalizes legacy theme IDs cleanly', () => {
     assert.equal(DEFAULT_APP_THEME, 'oscuro');
-    assert.deepEqual(
-      [...APP_THEMES],
-      ['oscuro', 'claro', 'claro_calido', 'azul', 'classic_old']
-    );
-    assert.equal(APP_THEME_LIST.length, 5);
+    assert.deepEqual([...APP_THEMES], ['oscuro', 'claro']);
+    assert.equal(APP_THEME_LIST.length, 2);
     assert.deepEqual(
       APP_THEME_LIST.map((t) => [t.id, t.label]),
       [
         ['oscuro', 'Oscuro'],
         ['claro', 'Claro'],
-        ['claro_calido', 'Claro Cálido'],
-        ['azul', 'Azul'],
-        ['classic_old', 'Classic Old'],
       ]
     );
 
     assert.equal(normalizeAppThemeId(undefined), 'oscuro');
     assert.equal(normalizeAppThemeId(null), 'oscuro');
     assert.equal(normalizeAppThemeId('neon_pink'), 'oscuro');
-    assert.equal(normalizeAppThemeId('classic_old'), 'classic_old');
+    assert.equal(normalizeAppThemeId('azul'), 'oscuro');
+    assert.equal(normalizeAppThemeId('classic_old'), 'oscuro');
+    assert.equal(normalizeAppThemeId('claro_calido'), 'claro');
+    assert.equal(normalizeAppThemeId('claro'), 'claro');
 
     applyActiveAppTheme('claro');
     assert.equal(COLORS.bg, APP_THEME_CATALOG.claro.colors.bg);
@@ -69,7 +66,7 @@ describe('Phase 14 — Multi-Theme System, SQLite V10 & Backup Sync (100% offlin
     assert.equal(COLORS.surface1, APP_THEME_CATALOG.oscuro.colors.surface1);
   });
 
-  it('defaults app_theme to oscuro in V10, persists all 5 themes, and round-trips JSON backup (including legacy V9 backup)', async () => {
+  it('defaults app_theme to oscuro in V10, persists claro & oscuro, and normalizes legacy themes in JSON backups', async () => {
     const db1 = new NodeSqliteAdapter(':memory:');
     dbs.push(db1);
     await db1.execAsync(INIT_PRAGMAS_SQL);
@@ -90,9 +87,9 @@ describe('Phase 14 — Multi-Theme System, SQLite V10 & Backup Sync (100% offlin
     const parsed = JSON.parse(backup.json) as {
       tables: { user_profile: Array<Record<string, unknown>> };
     };
-    assert.equal(parsed.tables.user_profile[0].app_theme, 'classic_old');
+    assert.equal(parsed.tables.user_profile[0].app_theme, 'claro');
 
-    // Fresh DB restores 'classic_old' from V10 backup
+    // Fresh DB restores 'claro' from backup
     const db2 = new NodeSqliteAdapter(':memory:');
     dbs.push(db2);
     await db2.execAsync(INIT_PRAGMAS_SQL);
@@ -101,12 +98,18 @@ describe('Phase 14 — Multi-Theme System, SQLite V10 & Backup Sync (100% offlin
 
     await importDatabaseBackup(db2, backup.json);
     const restored = await getProfile(db2);
-    assert.equal(restored.app_theme, 'classic_old');
+    assert.equal(restored.app_theme, 'claro');
 
-    // Legacy pre-V10 backup without app_theme defaults cleanly to 'oscuro'
-    delete parsed.tables.user_profile[0].app_theme;
+    // Legacy backup containing deprecated 'classic_old' maps cleanly to 'oscuro'
+    parsed.tables.user_profile[0].app_theme = 'classic_old';
     await importDatabaseBackup(db2, JSON.stringify(parsed));
     const migratedFromLegacy = await getProfile(db2);
     assert.equal(migratedFromLegacy.app_theme, 'oscuro');
+
+    // Legacy backup without app_theme defaults cleanly to 'oscuro'
+    delete parsed.tables.user_profile[0].app_theme;
+    await importDatabaseBackup(db2, JSON.stringify(parsed));
+    const migratedFromMissing = await getProfile(db2);
+    assert.equal(migratedFromMissing.app_theme, 'oscuro');
   });
 });

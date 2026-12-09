@@ -1,5 +1,14 @@
 import { View, StyleSheet } from 'react-native';
-import Svg, { Circle, Ellipse, Line, Path, Rect } from 'react-native-svg';
+import Svg, {
+  Circle,
+  Defs,
+  Ellipse,
+  Line,
+  LinearGradient,
+  Path,
+  Rect,
+  Stop,
+} from 'react-native-svg';
 import type { RoleplayCharacter } from '../domain/roleplayScenarios';
 import type { TutorEmotion } from '../domain/types';
 
@@ -19,6 +28,8 @@ export function RoleplayCharacterIcon({
   const isSurprised = mood === 'surprised';
   const isThinking = mood === 'thinking';
 
+  const radius = Math.round(size * 0.34);
+
   return (
     <View
       style={[
@@ -26,14 +37,36 @@ export function RoleplayCharacterIcon({
         {
           width: size,
           height: size,
-          borderRadius: size / 2,
+          borderRadius: radius,
           backgroundColor: avatar.bgColor,
           borderColor: `${avatar.accentColor}66`,
         },
       ]}
     >
       <Svg width={size} height={size} viewBox="0 0 64 64">
-        <Circle cx={32} cy={32} r={30} fill={avatar.bgColor} />
+        <Defs>
+          <LinearGradient id={`rpBg-${character.name.replace(/\W+/g, '')}`} x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0%" stopColor={avatar.bgColor} stopOpacity="1" />
+            <Stop offset="100%" stopColor={avatar.accentColor} stopOpacity="0.34" />
+          </LinearGradient>
+        </Defs>
+        <Rect x={2} y={2} width={60} height={60} rx={18} fill={avatar.bgColor} />
+        <Rect
+          x={2}
+          y={2}
+          width={60}
+          height={60}
+          rx={18}
+          fill={`url(#rpBg-${character.name.replace(/\W+/g, '')})`}
+        />
+        <Path
+          d="M14 14C20 8 44 8 50 14"
+          stroke="#FFFFFF"
+          strokeWidth={1.6}
+          strokeOpacity={0.26}
+          strokeLinecap="round"
+          fill="none"
+        />
 
         {avatar.hairStyle === 'bob' ? (
           <Path
@@ -123,8 +156,10 @@ export function RoleplayCharacterIcon({
           </>
         ) : null}
 
-        <Circle cx={26.5} cy={29} r={2} fill="#0F172A" />
-        <Circle cx={37.5} cy={29} r={2} fill="#0F172A" />
+        <Circle cx={26.5} cy={29} r={2.3} fill="#0F172A" />
+        <Circle cx={25.7} cy={28.2} r={0.8} fill="#FFFFFF" />
+        <Circle cx={37.5} cy={29} r={2.3} fill="#0F172A" />
+        <Circle cx={36.7} cy={28.2} r={0.8} fill="#FFFFFF" />
 
         {avatar.accessory === 'glasses' ? (
           <>

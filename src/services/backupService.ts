@@ -3,10 +3,11 @@ import { SCHEMA_VERSION } from '../db/schema';
 import type { SqlDatabase } from '../db/types';
 import {
   API_KEY_MODES,
-  APP_THEMES,
   AVATAR_STYLES,
   CEFR_LEVELS,
+  LEARNING_GOALS,
 } from '../domain/types';
+import { normalizeAppThemeId } from '../theme/themes';
 
 export const BACKUP_FORMAT_ID = 'english_tutor_sqlite_backup' as const;
 
@@ -53,7 +54,15 @@ const BackupProfileRowZod = z.object({
     .optional()
     .default(1),
   avatar_style: z.enum(AVATAR_STYLES).optional().default('alex'),
-  app_theme: z.enum(APP_THEMES).optional().default('oscuro'),
+  app_theme: z
+    .string()
+    .optional()
+    .transform((v) => normalizeAppThemeId(v)),
+  learning_goal: z.enum(LEARNING_GOALS).optional().default('daily_conversation'),
+  subtitles_enabled: z
+    .union([z.number().int().min(0).max(1), z.boolean()])
+    .optional()
+    .default(1),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -99,6 +108,7 @@ const BackupSummaryRowZod = z.object({
   summary_text: z.string(),
   understood_well: z.string().nullable(),
   pending_topics: z.string().nullable(),
+  actionable_json: z.string().nullable().optional().default(null),
   turns_count: z.number().int().min(0),
   duration_seconds: z.number().int().min(0),
   created_at: z.string(),
@@ -164,6 +174,31 @@ const BackupStoryProgressRowZod = z.object({
   updated_at: z.string(),
 });
 
+const BackupDailyPlanProgressRowZod = z.object({
+  day_key: z.string().min(1),
+  step_id: z.string().min(1),
+  completed_at: z.string(),
+});
+
+const BackupPronunciationLogRowZod = z.object({
+  id: z.number().int().positive(),
+  mistake_id: z.number().int().positive().nullable().optional().default(null),
+  unit_id: z.string().nullable().optional().default(null),
+  target_text: z.string(),
+  pattern_label_es: z.string(),
+  passed: z.union([z.number().int().min(0).max(1), z.boolean()]),
+  used_ai_eval: z.union([z.number().int().min(0).max(1), z.boolean()]),
+  feedback_es: z.string().nullable().optional().default(null),
+  created_at: z.string(),
+});
+
+const BackupCustomRoleplayRowZod = z.object({
+  id: z.string().min(1),
+  scenario_json: z.string().min(2),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
 export const BackupSnapshotZodSchema = z.object({
   format: z.literal(BACKUP_FORMAT_ID),
   schema_version: z.number().int().min(1),
@@ -181,6 +216,18 @@ export const BackupSnapshotZodSchema = z.object({
       .default([]),
     story_progress: z
       .array(BackupStoryProgressRowZod)
+      .optional()
+      .default([]),
+    daily_plan_progress: z
+      .array(BackupDailyPlanProgressRowZod)
+      .optional()
+      .default([]),
+    pronunciation_practice_log: z
+      .array(BackupPronunciationLogRowZod)
+      .optional()
+      .default([]),
+    custom_roleplays: z
+      .array(BackupCustomRoleplayRowZod)
       .optional()
       .default([]),
   }),
@@ -221,6 +268,9 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
     chatHistoryRows,
     roleplaySessionRows,
     storyProgressRows,
+    dailyPlanRows,
+    pronunciationLogRows,
+    customRoleplayRows,
   ] = await Promise.all([
     db.getAllAsync<Record<string, unknown>>('SELECT * FROM user_profile WHERE id = 1'),
     db.getAllAsync<Record<string, unknown>>(
@@ -244,6 +294,15 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
     db.getAllAsync<Record<string, unknown>>(
       'SELECT * FROM story_progress ORDER BY updated_at DESC'
     ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM daily_plan_progress ORDER BY day_key DESC, step_id ASC'
+    ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM pronunciation_practice_log ORDER BY id ASC'
+    ),
+    db.getAllAsync<Record<string, unknown>>(
+      'SELECT * FROM custom_roleplays ORDER BY updated_at DESC'
+    ),
   ]);
 
   const rawSnapshot = {
@@ -259,6 +318,9 @@ export async function exportDatabaseBackup(db: SqlDatabase): Promise<{
       chat_history: chatHistoryRows,
       roleplay_sessions: roleplaySessionRows,
       story_progress: storyProgressRows,
+      daily_plan_progress: dailyPlanRows,
+      pronunciation_practice_log: pronunciationLogRows,
+      custom_roleplays: customRoleplayRows,
     },
   };
 
@@ -301,6 +363,9 @@ export async function importDatabaseBackup(
   await db.withTransactionAsync(async () => {
     // Delete in strict FK child-to-parent order
     await db.execAsync(`
+      DELETE FROM pronunciation_practice_log;
+      DELETE FROM daily_plan_progress;
+      DELETE FROM custom_roleplays;
       DELETE FROM story_progress;
       DELETE FROM roleplay_sessions;
       DELETE FROM chat_history;
@@ -356,8 +421,9 @@ export async function importDatabaseBackup(
         monthly_budget_eur, hands_free_mode,
         speech_rate_manual_override, base_accent, uk_notes_enabled,
         correction_strictness, audio_first_mode, extra_tutor_instructions,
-        avatar_enabled, avatar_style, app_theme, created_at, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        avatar_enabled, avatar_style, app_theme, learning_goal,
+        subtitles_enabled, created_at, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         p.cefr_level,
         safeCurrentUnitId,
@@ -383,6 +449,8 @@ export async function importDatabaseBackup(
         toIntFlag(p.avatar_enabled, 1),
         p.avatar_style ?? 'alex',
         p.app_theme ?? 'oscuro',
+        p.learning_goal ?? 'daily_conversation',
+        toIntFlag(p.subtitles_enabled, 1),
         p.created_at,
         p.updated_at,
       ]
@@ -417,13 +485,15 @@ export async function importDatabaseBackup(
       );
     }
 
+    const mistakeIds = new Set(snapshot.tables.mistake_bank.map((m) => m.id));
+
     for (const s of snapshot.tables.session_summaries) {
       const safeUnitId = s.unit_id && unitIds.has(s.unit_id) ? s.unit_id : null;
       await db.runAsync(
         `INSERT INTO session_summaries (
           id, unit_id, cefr_level, summary_text, understood_well,
-          pending_topics, turns_count, duration_seconds, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          pending_topics, actionable_json, turns_count, duration_seconds, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           s.id,
           safeUnitId,
@@ -431,6 +501,7 @@ export async function importDatabaseBackup(
           s.summary_text,
           s.understood_well,
           s.pending_topics,
+          s.actionable_json ?? null,
           s.turns_count,
           s.duration_seconds,
           s.created_at,
@@ -522,6 +593,45 @@ export async function importDatabaseBackup(
           st.xp_awarded ?? 0,
           st.updated_at,
         ]
+      );
+    }
+
+    for (const dp of snapshot.tables.daily_plan_progress) {
+      await db.runAsync(
+        `INSERT INTO daily_plan_progress (day_key, step_id, completed_at)
+         VALUES (?, ?, ?)`,
+        [dp.day_key, dp.step_id, dp.completed_at]
+      );
+    }
+
+    for (const pr of snapshot.tables.pronunciation_practice_log) {
+      const safeMistakeId =
+        pr.mistake_id && mistakeIds.has(pr.mistake_id) ? pr.mistake_id : null;
+      const safeUnitId = pr.unit_id && unitIds.has(pr.unit_id) ? pr.unit_id : null;
+      await db.runAsync(
+        `INSERT INTO pronunciation_practice_log (
+          id, mistake_id, unit_id, target_text, pattern_label_es,
+          passed, used_ai_eval, feedback_es, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          pr.id,
+          safeMistakeId,
+          safeUnitId,
+          pr.target_text,
+          pr.pattern_label_es,
+          toIntFlag(pr.passed, 0),
+          toIntFlag(pr.used_ai_eval, 0),
+          pr.feedback_es ?? null,
+          pr.created_at,
+        ]
+      );
+    }
+
+    for (const cr of snapshot.tables.custom_roleplays) {
+      await db.runAsync(
+        `INSERT INTO custom_roleplays (id, scenario_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)`,
+        [cr.id, cr.scenario_json, cr.created_at, cr.updated_at]
       );
     }
   });

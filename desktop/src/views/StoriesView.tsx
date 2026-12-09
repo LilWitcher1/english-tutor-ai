@@ -58,6 +58,8 @@ interface StoriesViewProps {
   bootstrap: DesktopBootstrapState;
   onBootstrapChange: (next: DesktopBootstrapState) => void;
   onOpenSetup: () => void;
+  initialStoryId?: string | null;
+  onClearInitialStory?: () => void;
 }
 
 const LEVEL_FILTERS: readonly ('ALL' | 'A1' | 'A2' | 'B1' | 'B2')[] = [
@@ -103,6 +105,8 @@ export function StoriesView({
   bootstrap,
   onBootstrapChange,
   onOpenSetup,
+  initialStoryId,
+  onClearInitialStory,
 }: StoriesViewProps) {
   const { profile, envStatus } = bootstrap;
   const audioFirst = profile.audio_first_mode;
@@ -182,6 +186,16 @@ export function StoriesView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!initialStoryId) return;
+    const match = MINI_STORIES.find((s) => s.id === initialStoryId);
+    onClearInitialStory?.();
+    if (match) {
+      openStory(match, Boolean(progressMap[match.id]));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialStoryId]);
+
   const speakStoryLine = (
     story: MiniStory,
     speakerId: string,
@@ -222,6 +236,22 @@ export function StoriesView({
         setLoadingTtsId(null);
         setPlayingId(null);
       },
+    });
+  };
+
+  const speakQuickWord = (story: MiniStory, speakerId: string, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setLoadingTtsId(null);
+    setPlayingId(null);
+    const voice = getStorySpeakerVoice(story, speakerId);
+    void speakTutorText(clean, {
+      rate: profile.speech_rate,
+      language: voice.accent,
+      engine: 'local_speech',
+      localVoiceId: voice.kokoroVoiceId,
+      preferredGender: voice.gender,
+      pitch: voice.pitch,
     });
   };
 
@@ -834,6 +864,9 @@ export function StoriesView({
                     <InteractiveBotText
                       text={step.textEn}
                       vocabHighlights={step.vocabHighlights}
+                      onSpeakPhrase={(phrase) =>
+                        speakQuickWord(activeStory, step.speakerId, phrase)
+                      }
                     />
                   ) : (
                     <div className="muted small">
@@ -1021,15 +1054,23 @@ export function StoriesView({
                       <button
                         key={pair.id}
                         type="button"
-                        disabled={matched}
-                        className={`match-chip ${matched ? 'is-matched' : ''} ${
+                        className={`match-chip ${matched ? 'is-matched is-playable' : ''} ${
                           selected ? 'is-selected' : ''
                         }`}
-                        onClick={() =>
-                          setSelectedEnId(selected ? null : pair.id)
+                        title={
+                          matched
+                            ? `Escuchar "${pair.en}"`
+                            : `Escuchar "${pair.en}" y seleccionar`
                         }
+                        onClick={() => {
+                          speakQuickWord(activeStory, 'narrator', pair.en);
+                          if (!matched) {
+                            setSelectedEnId(selected ? null : pair.id);
+                          }
+                        }}
                       >
-                        {pair.en}
+                        <span>{pair.en}</span>
+                        <Volume2 size={14} className="match-chip-speaker" />
                       </button>
                     );
                   })}
@@ -1292,6 +1333,9 @@ export function StoriesView({
                         <InteractiveBotText
                           text={reflectionTurn.replyEn}
                           vocabHighlights={reflectionTurn.vocabHighlights}
+                          onSpeakPhrase={(phrase) =>
+                            speakQuickWord(activeStory, 'narrator', phrase)
+                          }
                         />
                         <div className="translation-box">
                           {reflectionTurn.replyEs}

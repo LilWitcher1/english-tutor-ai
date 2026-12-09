@@ -43,6 +43,7 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
     'word_corrections',
     'drill_turn_passed',
     'tutor_emotion',
+    'is_coaching_pause',
     'unit_progress_delta',
     'unit_mastered',
     'mini_challenge_score',
@@ -254,6 +255,12 @@ export const TUTOR_TURN_RESPONSE_SCHEMA: Schema = {
       description:
         'Facial expression for the animated tutor avatar matching the warmth, encouragement, surprise, or light humor in tutor_reply_en.',
     },
+    is_coaching_pause: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when the learner stepped out of the roleplay/drill/review to ask a direct question about pronunciation, intonation, natural usage, or asked for a phrase/audio evaluation.',
+    },
     unit_progress_delta: {
       type: Type.INTEGER,
       description:
@@ -357,6 +364,11 @@ export const TutorTurnResponseZodSchema = z.object({
     .enum(TUTOR_EMOTIONS)
     .nullish()
     .transform((v) => v ?? undefined)
+    .optional(),
+  is_coaching_pause: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
     .optional(),
   unit_progress_delta: z
     .number()
@@ -590,21 +602,64 @@ export type PlacementSpeakingEvalResponse = z.infer<
 
 export const SESSION_SUMMARY_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
-  required: ['summary_text', 'understood_well', 'pending_topics'],
-  propertyOrdering: ['summary_text', 'understood_well', 'pending_topics'],
+  required: [
+    'summary_text',
+    'understood_well',
+    'pending_topics',
+    'strengths_es',
+    'improvements_es',
+    'review_items',
+    'next_session_recommendation_es',
+  ],
+  propertyOrdering: [
+    'summary_text',
+    'understood_well',
+    'pending_topics',
+    'strengths_es',
+    'improvements_es',
+    'review_items',
+    'next_session_recommendation_es',
+  ],
   properties: {
     summary_text: {
       type: Type.STRING,
       description:
-        'Compact summary in Spanish (maximum 100 words) of what was practiced, mastered, and pending.',
+        'Compact summary in Spanish (maximum 90 words) strictly grounded in what occurred in this session (never invent scores).',
     },
     understood_well: {
       type: Type.STRING,
-      description: 'Short note on concepts the student handled accurately.',
+      description: 'Short note in Spanish on what the learner handled well.',
     },
     pending_topics: {
       type: Type.STRING,
-      description: 'Short note on points to reinforce next session.',
+      description: 'Short note in Spanish on concrete points to reinforce next.',
+    },
+    strengths_es: {
+      type: Type.ARRAY,
+      description: '1 to 3 concrete achievements observed in this session (Spanish).',
+      items: { type: Type.STRING },
+    },
+    improvements_es: {
+      type: Type.ARRAY,
+      description: '1 or 2 concrete, actionable aspects to improve next (Spanish).',
+      items: { type: Type.STRING },
+    },
+    review_items: {
+      type: Type.ARRAY,
+      description: 'Up to 4 real errors or useful expressions from the transcript worth reviewing.',
+      items: {
+        type: Type.OBJECT,
+        required: ['item', 'reason_es'],
+        propertyOrdering: ['item', 'reason_es'],
+        properties: {
+          item: { type: Type.STRING },
+          reason_es: { type: Type.STRING },
+        },
+      },
+    },
+    next_session_recommendation_es: {
+      type: Type.STRING,
+      description: 'One simple, practical recommendation in Spanish for the next session.',
     },
   },
 };
@@ -613,6 +668,27 @@ export const SessionSummaryResponseZodSchema = z.object({
   summary_text: z.string().min(1),
   understood_well: z.string(),
   pending_topics: z.string(),
+  strengths_es: z
+    .array(z.string().min(1))
+    .optional()
+    .default([])
+    .transform((items) => items.slice(0, 3)),
+  improvements_es: z
+    .array(z.string().min(1))
+    .optional()
+    .default([])
+    .transform((items) => items.slice(0, 2)),
+  review_items: z
+    .array(
+      z.object({
+        item: z.string().min(1),
+        reason_es: z.string().min(1),
+      })
+    )
+    .optional()
+    .default([])
+    .transform((items) => items.slice(0, 4)),
+  next_session_recommendation_es: z.string().optional().default(''),
 });
 
 export type GeneratedSessionSummary = z.infer<
@@ -664,6 +740,8 @@ export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
     'has_errors',
     'word_corrections',
     'corrections',
+    'pronunciation_tip',
+    'is_coaching_pause',
     'vocab_highlights',
     'mission_progress',
     'mission_completed',
@@ -736,6 +814,18 @@ export const ROLEPLAY_TURN_RESPONSE_SCHEMA: Schema = {
         },
       },
     },
+    pronunciation_tip: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'Optional concrete tip on pronunciation, stress, intonation, or Spanish-friendly phonetics (especially when evaluating audio or answering pronunciation questions); null if not needed.',
+    },
+    is_coaching_pause: {
+      type: Type.BOOLEAN,
+      nullable: true,
+      description:
+        'True ONLY when the learner paused the scene to ask about pronunciation, intonation, how to say something naturally, or requested a direct evaluation.',
+    },
     vocab_highlights: {
       type: Type.ARRAY,
       description:
@@ -782,6 +872,12 @@ export const RoleplayTurnResponseZodSchema = z.object({
   corrections: z
     .array(TutorCorrectionZodSchema)
     .transform((items) => items.slice(0, 2)),
+  pronunciation_tip: optionalNullableString,
+  is_coaching_pause: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? false)
+    .optional(),
   vocab_highlights: z
     .array(VocabHighlightZodSchema)
     .transform((items) => items.slice(0, 6)),
@@ -980,4 +1076,116 @@ export const StoryReflectionResponseZodSchema = z.object({
 
 export type StoryReflectionResponse = z.infer<
   typeof StoryReflectionResponseZodSchema
+>;
+
+export const CUSTOM_ROLEPLAY_GEN_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  required: [
+    'title_es',
+    'subtitle_es',
+    'user_goal_es',
+    'opening_context_en',
+    'character_name',
+    'character_gender',
+    'role_title_es',
+    'tagline_es',
+    'humor_style_es',
+    'personality_prompt_en',
+    'key_vocab',
+  ],
+  propertyOrdering: [
+    'title_es',
+    'subtitle_es',
+    'user_goal_es',
+    'opening_context_en',
+    'character_name',
+    'character_gender',
+    'role_title_es',
+    'tagline_es',
+    'humor_style_es',
+    'personality_prompt_en',
+    'key_vocab',
+  ],
+  properties: {
+    title_es: {
+      type: Type.STRING,
+      description: 'Catchy short title in Spanish (3-6 words).',
+    },
+    subtitle_es: {
+      type: Type.STRING,
+      description: 'One-sentence Spanish teaser explaining what makes the scene fun/practical.',
+    },
+    user_goal_es: {
+      type: Type.STRING,
+      description: 'Clear mission in Spanish for the learner.',
+    },
+    opening_context_en: {
+      type: Type.STRING,
+      description: 'Rich English setting description (1-2 sentences).',
+    },
+    character_name: {
+      type: Type.STRING,
+      description: 'Realistic English first name for the interlocutor (e.g. Hannah, David, Sophie).',
+    },
+    character_gender: {
+      type: Type.STRING,
+      format: 'enum',
+      enum: ['F', 'M'],
+    },
+    role_title_es: {
+      type: Type.STRING,
+      description: 'Concise Spanish role description (2-4 words).',
+    },
+    tagline_es: {
+      type: Type.STRING,
+      description: 'Brief character personality trait in Spanish.',
+    },
+    humor_style_es: {
+      type: Type.STRING,
+      description: 'Brief note in Spanish describing the tone/humor.',
+    },
+    personality_prompt_en: {
+      type: Type.STRING,
+      description: 'System prompt instruction in English ("You are <Name>, ...").',
+    },
+    key_vocab: {
+      type: Type.ARRAY,
+      description: '4 to 6 useful English phrases or vocabulary items with Spanish translations.',
+      items: {
+        type: Type.OBJECT,
+        required: ['word', 'translation_es'],
+        propertyOrdering: ['word', 'translation_es'],
+        properties: {
+          word: { type: Type.STRING },
+          translation_es: { type: Type.STRING },
+        },
+      },
+    },
+  },
+};
+
+export const CustomRoleplayGenZodSchema = z.object({
+  title_es: z.string().min(2),
+  subtitle_es: z.string().min(4),
+  user_goal_es: z.string().min(4),
+  opening_context_en: z.string().min(8),
+  character_name: z.string().min(1),
+  character_gender: z.enum(['F', 'M']),
+  role_title_es: z.string().min(2),
+  tagline_es: z.string().min(2),
+  humor_style_es: z.string().min(2),
+  personality_prompt_en: z.string().min(10),
+  key_vocab: z
+    .array(
+      z.object({
+        word: z.string().min(1),
+        translation_es: z.string().min(1),
+      })
+    )
+    .min(2)
+    .transform((items) => items.slice(0, 6)),
+});
+
+export type CustomRoleplayGenResponse = z.infer<
+  typeof CustomRoleplayGenZodSchema
 >;

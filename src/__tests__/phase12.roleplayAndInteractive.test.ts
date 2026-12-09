@@ -19,11 +19,16 @@ import { validateCurriculum } from '../domain/curriculumSchema';
 import {
   buildBotTextSegments,
   buildUserTextSegments,
+  splitPlainIntoSpeakableParts,
 } from '../domain/interactiveText';
 import {
   getRoleplayScenarioById,
   ROLEPLAY_SCENARIOS,
 } from '../domain/roleplayScenarios';
+import {
+  buildContextPacket,
+  buildTutorSystemInstruction,
+} from '../services/promptBuilder';
 import {
   createGeminiService,
   resetFreeKeyCooldownForTests,
@@ -93,6 +98,36 @@ describe('Phase 12 — Duolingo-style Roleplays, Interactive Vocab/Errors & Answ
     }
     assert.equal(vocab[1].text, 'oat milk');
     assert.equal(vocab[2].text, 'for here or to go');
+  });
+
+  it('groups natural phrasal verbs and expressions in plain text while preserving exact spacing and punctuation', () => {
+    const sample =
+      "By the way, I picked up my suitcase by mistake — don't worry, let's catch up!";
+    const parts = splitPlainIntoSpeakableParts(sample);
+    assert.equal(parts.map((p) => p.text).join(''), sample);
+
+    const chunks = parts.filter((p) => p.kind === 'chunk');
+    assert.deepEqual(
+      chunks.map((c) => [c.speakText, c.isMultiWord]),
+      [
+        ['By the way', true],
+        ['I', false],
+        ['picked up', true],
+        ['my', false],
+        ['suitcase', false],
+        ['by mistake', true],
+        ["don't", false],
+        ['worry', false],
+        ["let's", false],
+        ['catch up', true],
+      ]
+    );
+
+    // Must not merge words across punctuation
+    const punctParts = splitPlainIntoSpeakableParts('Look, up there! Pick. Up?');
+    assert.equal(punctParts.map((p) => p.text).join(''), 'Look, up there! Pick. Up?');
+    const punctChunks = punctParts.filter((p) => p.kind === 'chunk');
+    assert.equal(punctChunks.some((c) => c.isMultiWord), false);
   });
 
   it('highlights explicit word_corrections and narrows long sentence diffs to wrong words only', () => {
@@ -344,5 +379,103 @@ describe('Phase 12 — Duolingo-style Roleplays, Interactive Vocab/Errors & Answ
     await deleteRoleplaySession(db2, 'coffee_shop');
     assert.equal(await getSavedRoleplaySession(db2, 'coffee_shop'), null);
     assert.equal((await listSavedRoleplaySessions(db2)).length, 0);
+  });
+
+  it('supports flexible coaching pauses over active roleplays and parses pronunciation_tip cleanly (100% offline)', async () => {
+    const [sampleUnit] = loadRealCurriculum().units;
+    const challengeUnit = {
+      ...sampleUnit,
+      mastery_score: 85,
+      status: 'in_progress' as const,
+      completed_at: null,
+    };
+    const packet = buildContextPacket({
+      level: 'A2',
+      unit: challengeUnit,
+      lastMasteredUnits: [],
+      pendingMistakes: [],
+      lastSessionSummaryText: 'Practice greeting.',
+      roleplayTurnNumber: 2,
+    });
+    const sysInstruction = buildTutorSystemInstruction(packet);
+    assert.ok(sysInstruction.includes('MODO TUTOR FLEXIBLE / CONSULTA LIBRE'));
+    assert.ok(sysInstruction.includes('is_coaching_pause'));
+
+    prevFreeKey = process.env.GEMINI_API_KEY_FREE;
+    process.env.GEMINI_API_KEY_FREE = 'AIzaSyFakeOfflineCoachingTest123456';
+
+    const db = new NodeSqliteAdapter(':memory:');
+    dbs.push(db);
+    await db.execAsync(INIT_PRAGMAS_SQL);
+    await applyMigrations(db);
+    await seedDatabase(db, loadRealCurriculum());
+
+    let capturedSystem = '';
+    const clientFactory: GeminiClientFactory = () => ({
+      models: {
+        generateContent: async (req) => {
+          capturedSystem = String(req.config?.systemInstruction ?? '');
+          return {
+            text: JSON.stringify({
+              bot_reply_en:
+                'Great question! Listen carefully: "Comfortable" has 3 beats: KUMF-ter-bul. Try saying it once and then we can jump back into the party!',
+              bot_reply_es_hint:
+                '¡Buena pregunta! "Comfortable" se pronuncia en 3 golpes: KUMF-ter-bul (no se pronuncia "com-for-ta-ble"). Pruébalo una vez y luego seguimos con la fiesta.',
+              transcription_user: '¿Cómo se pronuncia comfortable?',
+              character_mood: 'encouraging',
+              has_errors: false,
+              word_corrections: [],
+              corrections: [],
+              pronunciation_tip:
+                'Reduce las vocales centrales: KUMF-ter-bul (estrés fuerte en la primera sílaba).',
+              is_coaching_pause: true,
+              vocab_highlights: [
+                { phrase: 'Comfortable', translation_es: 'cómodo' },
+              ],
+              mission_progress: 35,
+              mission_completed: false,
+              completion_feedback_es: null,
+            }),
+            usageMetadata: {
+              promptTokenCount: 110,
+              candidatesTokenCount: 65,
+              totalTokenCount: 175,
+            },
+          };
+        },
+      },
+    });
+
+    const gemini = createGeminiService({ db, clientFactory });
+    const startRes = await gemini.startScenarioRoleplay({
+      scenario: ROLEPLAY_SCENARIOS[0],
+      cefrLevel: 'A2',
+      tutorAvatarStyle: 'maya',
+    });
+    assert.ok(startRes.data.bot_reply_en.length > 0);
+    assert.ok(
+      capturedSystem.includes('VISIBLE PROFILE AVATAR IN THIS CHAT') &&
+        capturedSystem.includes('"Sam"') &&
+        capturedSystem.includes('STRICT AVATAR IDENTITY RULE') &&
+        capturedSystem.includes('Maya')
+    );
+
+    const turnRes = await gemini.sendScenarioRoleplayTurn({
+      scenario: ROLEPLAY_SCENARIOS[0],
+      cefrLevel: 'A2',
+      history: [{ role: 'bot', text: 'Hey! Welcome!' }],
+      turnNumber: 2,
+      text: '¿Cómo se pronuncia comfortable?',
+      tutorAvatarStyle: 'maya',
+    });
+
+    assert.ok(capturedSystem.includes('FLEXIBLE COACHING PAUSE'));
+    assert.ok(
+      capturedSystem.includes('VISIBLE PROFILE AVATAR IN THIS CHAT') &&
+        capturedSystem.includes('"Sam"')
+    );
+    assert.equal(turnRes.data.is_coaching_pause, true);
+    assert.ok(turnRes.data.pronunciation_tip?.includes('KUMF-ter-bul'));
+    assert.equal(turnRes.data.mission_completed, false);
   });
 });

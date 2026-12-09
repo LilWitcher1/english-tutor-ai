@@ -19,9 +19,9 @@ export const AVATAR_STYLE_OPTIONS: readonly AvatarStyleOption[] = [
   {
     id: 'alex',
     name: 'Alex',
-    taglineEs: 'Coach moderno · Cercano y con humor ligero',
-    primaryColor: '#4F46E5',
-    secondaryColor: '#4338CA',
+    taglineEs: 'Coach cercano · Diseño 3D Stitch',
+    primaryColor: '#7E22CE',
+    secondaryColor: '#6CF8BB',
     skinTone: '#F6C8A5',
     hairColor: '#1E293B',
   },
@@ -29,19 +29,19 @@ export const AVATAR_STYLE_OPTIONS: readonly AvatarStyleOption[] = [
     id: 'maya',
     name: 'Maya',
     taglineEs: 'Mentora cálida · Expresiva y paciente',
-    primaryColor: '#F59E0B',
-    secondaryColor: '#D97706',
+    primaryColor: '#7E22CE',
+    secondaryColor: '#FFB877',
     skinTone: '#E8B288',
     hairColor: '#3B2314',
   },
   {
     id: 'nova',
     name: 'Nova',
-    taglineEs: 'Compañero IA · Visor luminoso expresivo',
-    primaryColor: '#10B981',
-    secondaryColor: '#4F46E5',
-    skinTone: '#1E293B',
-    hairColor: '#0F172A',
+    taglineEs: 'Compañero IA · Visor menta luminoso',
+    primaryColor: '#7E22CE',
+    secondaryColor: '#4EDEA3',
+    skinTone: '#191C1E',
+    hairColor: '#0B0F10',
     isBot: true,
   },
 ] as const;
@@ -96,6 +96,26 @@ export function getAvatarStyleMeta(style: AvatarStyle): AvatarStyleOption {
   );
 }
 
+/** Returns the names of all other avatars so prompts can forbid identity mix-ups. */
+export function getOtherAvatarNames(style: AvatarStyle): string[] {
+  return AVATAR_STYLE_OPTIONS.filter((item) => item.id !== style).map(
+    (item) => item.name
+  );
+}
+
+/** Returns a concise Spanish persona/gender cue matching the selected avatar miniature. */
+export function getAvatarVoicePersonaCueEs(style: AvatarStyle): string {
+  switch (style) {
+    case 'maya':
+      return 'femenino, cálida, expresiva y paciente';
+    case 'nova':
+      return 'compañero IA neutro, expresivo y cercano';
+    case 'alex':
+    default:
+      return 'masculino/neutro, cercano y con humor ligero';
+  }
+}
+
 export function resolveAvatarState(flags: {
   isRecording: boolean;
   isThinking: boolean;
@@ -122,16 +142,17 @@ export function getExpressionGeometry(
   let blushOpacity = 0;
   let sparkleVisible = false;
   let thoughtDotsVisible = false;
-  let ringColor = '#4F46E5';
+  let ringColor = '#7E22CE';
 
   switch (emotion) {
     case 'neutral':
       mouthShape = 'gentleSmile';
+      ringColor = '#DDB8FF';
       break;
     case 'happy':
       mouthShape = 'bigSmile';
       blushOpacity = 0.25;
-      ringColor = '#10B981';
+      ringColor = '#4EDEA3';
       break;
     case 'playful':
       rightEye = 'wink';
@@ -140,7 +161,7 @@ export function getExpressionGeometry(
       browTilt = 5;
       mouthShape = 'smirk';
       blushOpacity = 0.22;
-      ringColor = '#F59E0B';
+      ringColor = '#FFB877';
       break;
     case 'laughing':
       leftEye = 'happyArc';
@@ -150,14 +171,14 @@ export function getExpressionGeometry(
       mouthShape = 'laughOpen';
       blushOpacity = 0.42;
       sparkleVisible = true;
-      ringColor = '#F59E0B';
+      ringColor = '#FFB877';
       break;
     case 'encouraging':
       leftBrowOffset = -1.5;
       rightBrowOffset = -1.5;
       mouthShape = 'bigSmile';
       blushOpacity = 0.3;
-      ringColor = '#4F46E5';
+      ringColor = '#7E22CE';
       break;
     case 'proud':
       leftEye = 'happyArc';
@@ -165,7 +186,7 @@ export function getExpressionGeometry(
       mouthShape = 'bigSmile';
       blushOpacity = 0.35;
       sparkleVisible = true;
-      ringColor = '#10B981';
+      ringColor = '#4EDEA3';
       break;
     case 'surprised':
       leftEye = 'wide';
@@ -173,7 +194,7 @@ export function getExpressionGeometry(
       leftBrowOffset = -4;
       rightBrowOffset = -4;
       mouthShape = 'surprisedO';
-      ringColor = '#F59E0B';
+      ringColor = '#FFB877';
       break;
     case 'thinking':
       leftBrowOffset = -2.5;
@@ -181,7 +202,7 @@ export function getExpressionGeometry(
       browTilt = -6;
       mouthShape = 'flat';
       thoughtDotsVisible = true;
-      ringColor = '#4F46E5';
+      ringColor = '#DDB8FF';
       break;
   }
 
@@ -194,14 +215,14 @@ export function getExpressionGeometry(
     mouthShape = 'gentleSmile';
     sparkleVisible = false;
     thoughtDotsVisible = false;
-    ringColor = '#EF4444';
+    ringColor = '#FB7185';
   } else if (state === 'thinking') {
     leftBrowOffset = -2.5;
     rightBrowOffset = 1.2;
     browTilt = -7;
     mouthShape = 'flat';
     thoughtDotsVisible = true;
-    ringColor = '#F59E0B';
+    ringColor = '#FFB877';
   } else if (state === 'speaking') {
     const phase = Math.abs(Math.round(mouthPhase)) % 4;
     if (phase === 0) {
@@ -213,7 +234,7 @@ export function getExpressionGeometry(
     } else {
       mouthShape = 'speakSmall';
     }
-    ringColor = '#10B981';
+    ringColor = '#4EDEA3';
   }
 
   if (isBlinking) {

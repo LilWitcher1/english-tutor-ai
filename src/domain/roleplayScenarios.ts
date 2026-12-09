@@ -44,6 +44,8 @@ export interface RoleplayScenario {
   maxTurns: number;
   character: RoleplayCharacter;
   keyVocab: readonly RoleplayKeyVocab[];
+  isCustom?: boolean;
+  createdAt?: string;
 }
 
 export const ROLEPLAY_CATEGORIES: readonly RoleplayCategory[] = [

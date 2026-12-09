@@ -52,7 +52,7 @@ export default function IndexGate() {
     return <Redirect href="/placement" />;
   }
 
-  return <Redirect href="/(tabs)/tutor" />;
+  return <Redirect href="/(tabs)/home" />;
 }
 
 const createStyles = (colors: ThemeColors) =>

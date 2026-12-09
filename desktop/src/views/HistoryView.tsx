@@ -9,6 +9,7 @@ import type {
   ChatHistoryEntry,
 } from '../../../src/domain/types';
 import { FeedbackCard } from '../components/FeedbackCard';
+import { InteractiveBotText } from '../components/InteractiveBubbleText';
 import {
   DEFAULT_GEMINI_TTS_VOICE,
   speakTutorText,
@@ -122,6 +123,19 @@ export function HistoryView({ bootstrap }: HistoryViewProps) {
     }
   };
 
+  const speakQuickPhrase = (phrase: string) => {
+    const clean = phrase.trim();
+    if (!clean) return;
+    setLoadingTtsKey(null);
+    setPlayingTtsKey(null);
+    void speakTutorText(clean, {
+      rate: bootstrap.profile.speech_rate,
+      language: bootstrap.profile.base_accent,
+      engine: 'local_speech',
+      localVoiceId: bootstrap.profile.tts_voice_id,
+    });
+  };
+
   return (
     <div className="view-scroll stack-md">
       <div className="row gap-sm">
@@ -177,7 +191,14 @@ export function HistoryView({ bootstrap }: HistoryViewProps) {
                     {entry.unit_id ?? 'General'} ·{' '}
                     {entry.created_at.slice(11, 16)}
                   </div>
-                  <div className="bubble-text">{entry.text_en}</div>
+                  {entry.role === 'tutor' ? (
+                    <InteractiveBotText
+                      text={entry.text_en}
+                      onSpeakPhrase={speakQuickPhrase}
+                    />
+                  ) : (
+                    <div className="bubble-text">{entry.text_en}</div>
+                  )}
 
                   {entry.role === 'tutor' && showEs && entry.text_es_hint ? (
                     <div className="translation-box">{entry.text_es_hint}</div>

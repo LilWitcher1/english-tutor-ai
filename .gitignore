@@ -62,3 +62,6 @@ desktop/release.rar
 *.keystore
 keys.enc.json
 desktop/.env
+
+# local Stitch design raw archives
+stich design/

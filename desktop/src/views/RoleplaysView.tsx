@@ -1,27 +1,37 @@
 import {
   ArrowLeft,
   Award,
+  Captions,
   Eye,
   EyeOff,
   HelpCircle,
   Languages,
   Loader2,
   Mic,
+  Plus,
   RotateCcw,
   Send,
   Sparkles,
   Square,
+  Trash2,
   Volume2,
+  X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type {
   PersistedRoleplayMessage,
   SavedRoleplaySession,
 } from '../../../src/db/repositories/roleplaySessionRepo';
+import {
+  CUSTOM_ROLEPLAY_TONES,
+  validateCustomRoleplayDraft,
+  type CustomRoleplayTone,
+} from '../../../src/domain/customRoleplay';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
 } from '../../../src/domain/interactiveText';
+import { rankRoleplayScenariosForGoal } from '../../../src/domain/learningGoals';
 import {
   ROLEPLAY_CATEGORIES,
   ROLEPLAY_SCENARIOS,
@@ -32,7 +42,12 @@ import type {
   ExplainAnswerResponse,
   TutorCorrection,
 } from '../../../src/domain/tutorSchemas';
-import type { TutorEmotion } from '../../../src/domain/types';
+import {
+  CEFR_LEVELS,
+  type BaseAccent,
+  type CEFRLevel,
+  type TutorEmotion,
+} from '../../../src/domain/types';
 import { ExplainAnswerPanel } from '../components/ExplainAnswerPanel';
 import { FeedbackCard } from '../components/FeedbackCard';
 import {
@@ -40,6 +55,7 @@ import {
   InteractiveUserText,
 } from '../components/InteractiveBubbleText';
 import { RoleplayCharacterIcon } from '../components/RoleplayCharacterIcon';
+import { TurnSubtitlesBar } from '../components/TurnSubtitlesBar';
 import {
   DesktopAudioRecorder,
   formatRecordingDuration,
@@ -66,6 +82,8 @@ interface RoleplayMessage {
   vocabHighlights?: VocabHighlightItem[];
   wordCorrections?: WordCorrectionItem[];
   corrections: TutorCorrection[];
+  pronunciationTip?: string | null;
+  isCoachingPause?: boolean;
   explanation?: ExplainAnswerResponse;
 }
 
@@ -73,6 +91,8 @@ interface RoleplaysViewProps {
   bootstrap: DesktopBootstrapState;
   onBootstrapChange: (next: DesktopBootstrapState) => void;
   onOpenSetup: () => void;
+  initialScenarioId?: string | null;
+  onClearInitialScenario?: () => void;
 }
 
 function makeUid(prefix: string): string {
@@ -91,11 +111,25 @@ export function RoleplaysView({
   bootstrap,
   onBootstrapChange,
   onOpenSetup,
+  initialScenarioId,
+  onClearInitialScenario,
 }: RoleplaysViewProps) {
   const { profile, envStatus } = bootstrap;
   const [selectedCategory, setSelectedCategory] = useState<
-    'ALL' | RoleplayCategory
+    'ALL' | 'CUSTOM' | RoleplayCategory
   >('ALL');
+  const [customScenarios, setCustomScenarios] = useState<RoleplayScenario[]>([]);
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [draftContext, setDraftContext] = useState('');
+  const [draftGoal, setDraftGoal] = useState('');
+  const [draftInterlocutor, setDraftInterlocutor] = useState('');
+  const [draftCefr, setDraftCefr] = useState<CEFRLevel>(profile.cefr_level);
+  const [draftAccent, setDraftAccent] = useState<BaseAccent>(profile.base_accent);
+  const [draftTone, setDraftTone] = useState<CustomRoleplayTone>('cotidiano');
+  const [draftCategory, setDraftCategory] = useState<RoleplayCategory>('Cotidiano');
+  const [creatingScenario, setCreatingScenario] = useState(false);
+  const [creatorError, setCreatorError] = useState<string | null>(null);
+
   const [activeScenario, setActiveScenario] = useState<RoleplayScenario | null>(
     null
   );
@@ -118,6 +152,8 @@ export function RoleplaysView({
   >({});
 
   const recorderRef = useRef(new DesktopAudioRecorder());
+  const holdPressedRef = useRef(false);
+  const [captureMode, setCaptureMode] = useState<'tap' | 'hold'>('hold');
   const [isRecording, setIsRecording] = useState(false);
   const [recStatus, setRecStatus] = useState<DesktopRecordingStatus>({
     durationMs: 0,
@@ -129,15 +165,18 @@ export function RoleplaysView({
 
   useEffect(() => {
     let active = true;
-    void window.tutorApi
-      .listRoleplaySessions()
-      .then((rows) => {
+    void Promise.all([
+      window.tutorApi.listRoleplaySessions(),
+      window.tutorApi.listCustomRoleplays(),
+    ])
+      .then(([rows, customs]) => {
         if (!active) return;
         const next: Record<string, SavedRoleplaySession> = {};
         for (const r of rows) {
           next[r.scenarioId] = r;
         }
         setSavedSessions(next);
+        setCustomScenarios(customs);
       })
       .catch(() => {
         // Non-fatal if DB isn't ready yet
@@ -228,6 +267,21 @@ export function RoleplaysView({
         setLoadingTtsId(null);
         setPlayingId(null);
       },
+    });
+  };
+
+  const speakQuickPhrase = (scenario: RoleplayScenario, phrase: string) => {
+    const clean = phrase.trim();
+    if (!clean) return;
+    setLoadingTtsId(null);
+    setPlayingId(null);
+    void speakTutorText(clean, {
+      rate: profile.speech_rate,
+      language: scenario.character.accent,
+      engine: 'local_speech',
+      localVoiceId: scenario.character.kokoroVoiceId,
+      preferredGender: scenario.character.gender,
+      pitch: scenario.character.pitch,
     });
   };
 
@@ -352,16 +406,19 @@ export function RoleplaysView({
         awardXp: xpAwardedTotal === 0,
       });
 
+      const isPause = Boolean(res.response.is_coaching_pause);
       const botMsg: RoleplayMessage = {
         id: makeUid('rp-bot'),
         role: 'bot',
         textEn: res.response.bot_reply_en,
         textEsHint: res.response.bot_reply_es_hint,
         mood: res.response.character_mood,
-        revealedText: !audioFirst,
-        revealedTranslation: false,
+        revealedText: !audioFirst || isPause,
+        revealedTranslation: isPause,
         vocabHighlights: res.response.vocab_highlights,
         corrections: res.response.corrections,
+        pronunciationTip: res.response.pronunciation_tip ?? null,
+        isCoachingPause: isPause,
       };
 
       const userTurnMsg: RoleplayMessage = {
@@ -374,24 +431,29 @@ export function RoleplaysView({
       const nextMessages: RoleplayMessage[] = [...priorMsgsSnapshot, userTurnMsg, botMsg];
       setMessages(nextMessages);
 
-      const nextTurnNumber = Math.min(scenario.maxTurns, turnNumber + 1);
-      const nextProgressPct = res.response.mission_progress;
+      const nextTurnNumber = isPause
+        ? turnNumber
+        : Math.min(scenario.maxTurns, turnNumber + 1);
+      const nextProgressPct = isPause
+        ? progressPct
+        : Math.max(progressPct, res.response.mission_progress);
       const nextXpAwardedTotal =
         res.xpAwarded > 0 ? xpAwardedTotal + res.xpAwarded : xpAwardedTotal;
       const nextCompleted = Boolean(
-        res.response.mission_completed || completedFeedback
+        (!isPause && res.response.mission_completed) || completedFeedback
       );
-      const nextCompletedFeedback = res.response.mission_completed
-        ? res.response.completion_feedback_es ??
-          `¡Genial! Completaste "${scenario.titleEs}" con ${scenario.character.name}.`
-        : completedFeedback;
+      const nextCompletedFeedback =
+        !isPause && res.response.mission_completed
+          ? res.response.completion_feedback_es ??
+            `¡Genial! Completaste "${scenario.titleEs}" con ${scenario.character.name}.`
+          : completedFeedback;
 
       setProgressPct(nextProgressPct);
       setTurnNumber(nextTurnNumber);
       if (res.xpAwarded > 0) {
         setXpAwardedTotal(nextXpAwardedTotal);
       }
-      if (res.response.mission_completed && nextCompletedFeedback) {
+      if (!isPause && res.response.mission_completed && nextCompletedFeedback) {
         setCompletedFeedback(nextCompletedFeedback);
       }
       onBootstrapChange(res.bootstrap);
@@ -482,8 +544,14 @@ export function RoleplaysView({
         onStatus: setRecStatus,
         onMaxDurationReached: () => void handleStopRec(),
       });
+      if (captureMode === 'hold' && !holdPressedRef.current) {
+        await recorderRef.current.cancelRecording();
+        setIsRecording(false);
+        return;
+      }
       setIsRecording(true);
     } catch (err) {
+      holdPressedRef.current = false;
       setIsRecording(false);
       setErrorBanner(
         err instanceof Error ? err.message : 'No se pudo acceder al micrófono.'
@@ -492,6 +560,7 @@ export function RoleplaysView({
   };
 
   const handleStopRec = async () => {
+    holdPressedRef.current = false;
     if (!recorderRef.current.isRecording) {
       setIsRecording(false);
       return;
@@ -506,6 +575,91 @@ export function RoleplaysView({
         err instanceof Error ? err.message : 'Error procesando el audio.'
       );
     }
+  };
+
+  const handleCancelRec = async () => {
+    holdPressedRef.current = false;
+    await recorderRef.current.cancelRecording();
+    setIsRecording(false);
+  };
+
+  const handleToggleSubtitles = async () => {
+    const next = await window.tutorApi.updateProfile({
+      subtitles_enabled: !profile.subtitles_enabled,
+    });
+    onBootstrapChange(next);
+  };
+
+  useEffect(() => {
+    if (!initialScenarioId) return;
+    const all = [...customScenarios, ...ROLEPLAY_SCENARIOS];
+    const target = all.find((s) => s.id === initialScenarioId);
+    if (!target) return;
+    onClearInitialScenario?.();
+    const saved = savedSessions[target.id];
+    if (saved && saved.messages.length > 0) {
+      handleContinueScenario(target);
+    } else {
+      void handleStartScenario(target);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialScenarioId, customScenarios.length]);
+
+  const handleCreateCustomScenario = async () => {
+    if (!envStatus.configured) {
+      setCreatorError(
+        'Falta una clave Gemini configurada para crear escenarios con IA.'
+      );
+      return;
+    }
+    const check = validateCustomRoleplayDraft(
+      {
+        contextEs: draftContext,
+        userGoalEs: draftGoal,
+        interlocutorEs: draftInterlocutor,
+        cefrHint: draftCefr,
+        accent: draftAccent,
+        tone: draftTone,
+        category: draftCategory,
+      },
+      profile.cefr_level,
+      profile.base_accent
+    );
+    if (!check.valid) {
+      setCreatorError(check.errorEs);
+      return;
+    }
+    setCreatingScenario(true);
+    setCreatorError(null);
+    try {
+      const res = await window.tutorApi.createCustomRoleplay(check.normalized);
+      setCustomScenarios((prev) => [res.scenario, ...prev]);
+      onBootstrapChange(res.bootstrap);
+      setCreatorOpen(false);
+      setDraftContext('');
+      setDraftGoal('');
+      setDraftInterlocutor('');
+      await handleStartScenario(res.scenario);
+    } catch (err) {
+      setCreatorError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo crear el escenario con Gemini. Tus datos siguen aquí para reintentar.'
+      );
+    } finally {
+      setCreatingScenario(false);
+    }
+  };
+
+  const handleDeleteCustom = async (scenarioId: string) => {
+    const next = await window.tutorApi.deleteCustomRoleplay(scenarioId);
+    setCustomScenarios((prev) => prev.filter((c) => c.id !== scenarioId));
+    setSavedSessions((prev) => {
+      const copy = { ...prev };
+      delete copy[scenarioId];
+      return copy;
+    });
+    onBootstrapChange(next);
   };
 
   const handleRateChange = async (rate: number) => {
@@ -534,31 +688,50 @@ export function RoleplaysView({
   };
 
   if (!activeScenario) {
-    const visible =
-      selectedCategory === 'ALL'
-        ? ROLEPLAY_SCENARIOS
-        : ROLEPLAY_SCENARIOS.filter((s) => s.category === selectedCategory);
+    const allScenarios = [...customScenarios, ...ROLEPLAY_SCENARIOS];
+    const ranked = rankRoleplayScenariosForGoal(
+      allScenarios,
+      profile.learning_goal,
+      profile.cefr_level
+    );
+    const visible = ranked.filter(({ scenario }) => {
+      if (selectedCategory === 'CUSTOM') return Boolean(scenario.isCustom);
+      if (selectedCategory === 'ALL') return true;
+      return scenario.category === selectedCategory;
+    });
 
     return (
       <div className="view-scroll stack-md">
-        <div className="row-between">
+        <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div>
             <h2>Roleplays con IA</h2>
             <div className="muted small">
-              Escenarios cotidianos con personajes con personalidad, humor y voz
-              propia. Pasa el cursor sobre palabras en <strong>negrita</strong>{' '}
-              o errores para ver detalles.
+              Ordenados según tu objetivo y nivel ({profile.cefr_level}). Pasa
+              el cursor sobre palabras en <strong>negrita</strong> o errores para
+              ver detalles.
             </div>
           </div>
-          {!envStatus.configured ? (
+          <div className="row gap-sm">
             <button
               type="button"
               className="btn btn-primary"
-              onClick={onOpenSetup}
+              onClick={() => {
+                setCreatorError(null);
+                setCreatorOpen(true);
+              }}
             >
-              Configurar clave Gemini
+              <Plus size={15} /> Crear roleplay propio
             </button>
-          ) : null}
+            {!envStatus.configured ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onOpenSetup}
+              >
+                Configurar clave Gemini
+              </button>
+            ) : null}
+          </div>
         </div>
 
         <div className="chips-row">
@@ -567,7 +740,14 @@ export function RoleplaysView({
             className={`filter-pill ${selectedCategory === 'ALL' ? 'active' : ''}`}
             onClick={() => setSelectedCategory('ALL')}
           >
-            Todos ({ROLEPLAY_SCENARIOS.length})
+            Todos ({allScenarios.length})
+          </button>
+          <button
+            type="button"
+            className={`filter-pill ${selectedCategory === 'CUSTOM' ? 'active' : ''}`}
+            onClick={() => setSelectedCategory('CUSTOM')}
+          >
+            Mis roleplays ({customScenarios.length})
           </button>
           {ROLEPLAY_CATEGORIES.map((cat) => (
             <button
@@ -582,7 +762,7 @@ export function RoleplaysView({
         </div>
 
         <div className="roleplay-grid">
-          {visible.map((sc) => {
+          {visible.map(({ scenario: sc, recommendedForGoal, matchReasonEs }) => {
             const saved = savedSessions[sc.id];
             const hasSaved = Boolean(saved && saved.messages.length > 0);
             return (
@@ -590,7 +770,7 @@ export function RoleplaysView({
                 <div className="row gap-sm" style={{ alignItems: 'flex-start' }}>
                   <RoleplayCharacterIcon character={sc.character} size={52} />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="row-between gap-xs">
+                    <div className="row-between gap-xs" style={{ flexWrap: 'wrap' }}>
                       <span className="badge badge-info">
                         {sc.cefrHint} · {sc.character.accent}
                       </span>
@@ -608,6 +788,13 @@ export function RoleplaysView({
                         </span>
                       )}
                     </div>
+                    {recommendedForGoal || sc.isCustom ? (
+                      <div style={{ marginTop: 4 }}>
+                        <span className="badge badge-ok">
+                          {matchReasonEs ?? 'Recomendado'}
+                        </span>
+                      </div>
+                    ) : null}
                     <div className="small" style={{ marginTop: 6 }}>
                       <strong>{sc.titleEs}</strong>
                     </div>
@@ -655,22 +842,189 @@ export function RoleplaysView({
                       >
                         <RotateCcw size={14} /> Repasar
                       </button>
+                      {sc.isCustom ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          title="Eliminar escenario propio"
+                          onClick={() => void handleDeleteCustom(sc.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      ) : null}
                     </div>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ marginTop: 'auto' }}
-                    onClick={() => void handleStartScenario(sc)}
-                  >
-                    <Sparkles size={14} /> Empezar +{sc.xpReward} XP
-                  </button>
+                  <div className="row gap-xs" style={{ marginTop: 'auto' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flex: 1 }}
+                      onClick={() => void handleStartScenario(sc)}
+                    >
+                      <Sparkles size={14} /> Empezar +{sc.xpReward} XP
+                    </button>
+                    {sc.isCustom ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        title="Eliminar escenario propio"
+                        onClick={() => void handleDeleteCustom(sc.id)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    ) : null}
+                  </div>
                 )}
               </div>
             );
           })}
         </div>
+
+        {creatorOpen ? (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Crear roleplay propio"
+          >
+            <div className="modal-card stack-md">
+              <div className="row-between">
+                <div>
+                  <div className="kicker">ESCENARIO PERSONALIZADO CON IA</div>
+                  <h3>Crear roleplay propio</h3>
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => setCreatorOpen(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="stack-xs">
+                <label className="small">
+                  <strong>Contexto o situación *</strong>
+                </label>
+                <input
+                  className="input"
+                  value={draftContext}
+                  onChange={(e) => setDraftContext(e.target.value)}
+                  placeholder="Ej: Devolución de unas zapatillas sin ticket en una tienda de Londres"
+                  disabled={creatingScenario}
+                />
+              </div>
+
+              <div className="stack-xs">
+                <label className="small">
+                  <strong>Tu objetivo en inglés *</strong>
+                </label>
+                <input
+                  className="input"
+                  value={draftGoal}
+                  onChange={(e) => setDraftGoal(e.target.value)}
+                  placeholder="Ej: Explicar el problema con cortesía y conseguir un vale o cambio"
+                  disabled={creatingScenario}
+                />
+              </div>
+
+              <div className="stack-xs">
+                <label className="small">
+                  <strong>Tipo de interlocutor *</strong>
+                </label>
+                <input
+                  className="input"
+                  value={draftInterlocutor}
+                  onChange={(e) => setDraftInterlocutor(e.target.value)}
+                  placeholder="Ej: Encargado/a amable pero estricto con las normas"
+                  disabled={creatingScenario}
+                />
+              </div>
+
+              <div className="stack-xs">
+                <span className="tiny muted">Nivel sugerido, acento, categoría y tono:</span>
+                <div className="chips-row">
+                  {CEFR_LEVELS.map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      className={`filter-pill ${draftCefr === lvl ? 'active' : ''}`}
+                      onClick={() => setDraftCefr(lvl)}
+                    >
+                      {lvl}
+                    </button>
+                  ))}
+                </div>
+                <div className="chips-row">
+                  {(['en-US', 'en-GB'] as BaseAccent[]).map((acc) => (
+                    <button
+                      key={acc}
+                      type="button"
+                      className={`filter-pill ${draftAccent === acc ? 'active' : ''}`}
+                      onClick={() => setDraftAccent(acc)}
+                    >
+                      {acc === 'en-GB' ? 'Británico (en-GB)' : 'Americano (en-US)'}
+                    </button>
+                  ))}
+                  {ROLEPLAY_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`filter-pill ${draftCategory === cat ? 'active' : ''}`}
+                      onClick={() => setDraftCategory(cat)}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+                <div className="chips-row">
+                  {CUSTOM_ROLEPLAY_TONES.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      className={`filter-pill ${draftTone === t ? 'active' : ''}`}
+                      onClick={() => setDraftTone(t)}
+                    >
+                      Tono: {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {creatorError ? (
+                <div className="banner-error">{creatorError}</div>
+              ) : null}
+
+              <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={creatingScenario}
+                  onClick={() => setCreatorOpen(false)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={creatingScenario}
+                  onClick={() => void handleCreateCustomScenario()}
+                >
+                  {creatingScenario ? (
+                    <>
+                      <Loader2 className="spin" size={14} /> Preparando con Gemini...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles size={14} /> Generar y empezar
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -786,6 +1140,11 @@ export function RoleplaysView({
                 <div
                   className={`bubble ${isBot ? 'bubble-tutor' : 'bubble-user'}`}
                 >
+                  {isBot && msg.isCoachingPause ? (
+                    <div style={{ marginBottom: 6 }}>
+                      <span className="badge badge-info">Modo tutor · Pausa del rol</span>
+                    </div>
+                  ) : null}
                   {isBot ? (
                     audioFirst && !msg.revealedText ? (
                       <div className="muted small">
@@ -796,6 +1155,9 @@ export function RoleplaysView({
                         text={msg.textEn}
                         vocabHighlights={msg.vocabHighlights}
                         extraGlossary={glossary}
+                        onSpeakPhrase={(phrase) =>
+                          speakQuickPhrase(activeScenario, phrase)
+                        }
                       />
                     )
                   ) : (
@@ -940,10 +1302,10 @@ export function RoleplaysView({
                 </div>
               ) : null}
 
-              {isBot && msg.corrections.length > 0 ? (
+              {isBot && (msg.corrections.length > 0 || Boolean(msg.pronunciationTip)) ? (
                 <FeedbackCard
                   corrections={msg.corrections}
-                  pronunciationTip={null}
+                  pronunciationTip={msg.pronunciationTip ?? null}
                   ukDifference={null}
                   connectedSpeechTip={null}
                   turn8MiniSummary={null}
@@ -988,8 +1350,60 @@ export function RoleplaysView({
         {errorBanner ? <div className="banner-error">{errorBanner}</div> : null}
       </div>
 
-      <footer className="tutor-footer">
-        {isRecording ? (
+      {(() => {
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+        const lastBot = [...messages].reverse().find((m) => m.role === 'bot');
+        return (
+          <TurnSubtitlesBar
+            enabled={profile.subtitles_enabled}
+            speakerLabel={activeScenario.character.name}
+            tutorLabel={activeScenario.character.name}
+            lastUserText={lastUser?.textEn ?? null}
+            lastBotText={
+              lastBot
+                ? lastBot.revealedText
+                  ? lastBot.textEn
+                  : `Audio de ${activeScenario.character.name} (pulsa "Ver texto" para subtítulo)`
+                : null
+            }
+            lastBotTranslationEs={
+              lastBot?.revealedTranslation ? lastBot.textEsHint ?? null : null
+            }
+            isRecording={isRecording}
+            isTranscribing={busyAction === 'send'}
+            isBotSpeaking={playingId !== null}
+            onToggleEnabled={() => void handleToggleSubtitles()}
+          />
+        );
+      })()}
+
+      <footer className="tutor-footer stack-xs">
+        <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`btn-ghost-sm ${captureMode === 'hold' ? 'active' : ''}`}
+            onClick={() =>
+              setCaptureMode((m) => (m === 'tap' ? 'hold' : 'tap'))
+            }
+          >
+            {captureMode === 'hold'
+              ? 'Voz: Pulsar para hablar'
+              : 'Voz: Tocar ON/OFF'}
+          </button>
+          <button
+            type="button"
+            className={`btn-ghost-sm ${profile.subtitles_enabled ? 'active' : ''}`}
+            onClick={() => void handleToggleSubtitles()}
+          >
+            <Captions size={14} />
+            Subtítulos: {profile.subtitles_enabled ? 'ON' : 'OFF'}
+          </button>
+          <span className="muted tiny">
+            Micrófono apagado · Solo se envía audio a Gemini al enviarlo
+          </span>
+        </div>
+
+        {isRecording && captureMode === 'tap' ? (
           <div className="row-between recording-bar">
             <div className="row gap-sm">
               <span className="rec-dot" />
@@ -1009,10 +1423,7 @@ export function RoleplaysView({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => {
-                  void recorderRef.current.cancelRecording();
-                  setIsRecording(false);
-                }}
+                onClick={() => void handleCancelRec()}
               >
                 Cancelar
               </button>
@@ -1020,14 +1431,54 @@ export function RoleplaysView({
           </div>
         ) : (
           <div className="input-row">
-            <button
-              type="button"
-              className="btn btn-mic-hero"
-              disabled={busyAction !== null}
-              onClick={() => void handleStartRec()}
-            >
-              <Mic size={16} /> Hablar
-            </button>
+            {captureMode === 'hold' ? (
+              <>
+                <button
+                  type="button"
+                  className={`btn ${isRecording ? 'btn-danger' : 'btn-mic-hero'}`}
+                  disabled={busyAction !== null}
+                  onPointerDown={(e) => {
+                    if (busyAction !== null || isRecording) return;
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    holdPressedRef.current = true;
+                    void handleStartRec();
+                  }}
+                  onPointerUp={() => {
+                    holdPressedRef.current = false;
+                    if (recorderRef.current.isRecording) {
+                      void handleStopRec();
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    holdPressedRef.current = false;
+                    void handleCancelRec();
+                  }}
+                >
+                  <Mic size={16} />
+                  {isRecording
+                    ? `Grabando ${formatRecordingDuration(recStatus.durationMs)} · Suelta`
+                    : 'Mantén pulsado'}
+                </button>
+                {isRecording ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void handleCancelRec()}
+                  >
+                    Cancelar
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-mic-hero"
+                disabled={busyAction !== null}
+                onClick={() => void handleStartRec()}
+              >
+                <Mic size={16} /> Hablar
+              </button>
+            )}
             <input
               type="text"
               className="input"

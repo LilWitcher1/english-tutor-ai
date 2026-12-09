@@ -57,6 +57,7 @@ let lastAudioDataUrl: {
   provider: 'kokoro' | 'gemini_tts';
 } | null = null;
 let speaking = false;
+let speakRequestSeq = 0;
 const speakingListeners = new Set<(val: boolean) => void>();
 
 function notifySpeaking(next: boolean): void {
@@ -166,6 +167,7 @@ export async function listDesktopEnglishVoices(
 }
 
 export async function stopTutorSpeech(): Promise<void> {
+  speakRequestSeq += 1;
   if (activeAudioEl) {
     try {
       activeAudioEl.pause();
@@ -301,6 +303,7 @@ export async function speakTutorText(
   }
 
   await stopTutorSpeech();
+  const mySeq = ++speakRequestSeq;
   const engine: TtsEngine = options.engine ?? 'local_speech';
   const geminiVoice = options.geminiVoice?.trim() || DEFAULT_GEMINI_TTS_VOICE;
 
@@ -311,6 +314,9 @@ export async function speakTutorText(
         voiceName: geminiVoice,
         baseAccent: options.language,
       });
+      if (mySeq !== speakRequestSeq) {
+        return { engine: 'gemini_tts', provider: 'gemini_tts', cached: synth.cached, voiceUsed: synth.voiceUsed };
+      }
       const dataUrl = `data:audio/wav;base64,${synth.audioBase64}`;
       lastAudioDataUrl = {
         dataUrl,
@@ -329,6 +335,9 @@ export async function speakTutorText(
       options.onEngineUsed?.(info);
       return info;
     } catch (err) {
+      if (mySeq !== speakRequestSeq) {
+        return { engine: 'local_speech', cached: false, voiceUsed: null };
+      }
       const reason =
         err instanceof Error ? err.message : 'Fallo en Gemini TTS';
       const voiceUsed = await speakViaBrowserSpeech(cleaned, options);
@@ -358,6 +367,9 @@ export async function speakTutorText(
         voiceId: options.localVoiceId,
         baseAccent: options.language,
       });
+      if (mySeq !== speakRequestSeq) {
+        return { engine: 'local_speech', provider: 'kokoro', cached: synth.cached, voiceUsed: synth.voiceUsed };
+      }
       const dataUrl = `data:audio/wav;base64,${synth.audioBase64}`;
       lastAudioDataUrl = {
         dataUrl,
@@ -376,11 +388,17 @@ export async function speakTutorText(
       options.onEngineUsed?.(info);
       return info;
     } catch (err) {
+      if (mySeq !== speakRequestSeq) {
+        return { engine: 'local_speech', cached: false, voiceUsed: null };
+      }
       kokoroFallbackReason =
         err instanceof Error ? err.message : 'Kokoro local no disponible';
     }
   }
 
+  if (mySeq !== speakRequestSeq) {
+    return { engine: 'local_speech', cached: false, voiceUsed: null };
+  }
   const voiceUsed = await speakViaBrowserSpeech(cleaned, options);
   const info: SpeakEngineInfo = {
     engine: 'local_speech',

@@ -1,7 +1,11 @@
-import { Download, Palette, RefreshCw, School, Upload, Volume2 } from 'lucide-react';
+import { Download, Palette, RefreshCw, School, Target, Upload, Volume2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { GeminiModelId } from '../../../src/config/envCore';
 import { AVATAR_STYLE_OPTIONS } from '../../../src/domain/avatarConfig';
+import {
+  getLearningGoalMeta,
+  LEARNING_GOAL_OPTIONS,
+} from '../../../src/domain/learningGoals';
 import { APP_THEME_LIST } from '../../../src/theme/themes';
 import type {
   ApiKeyMode,
@@ -520,6 +524,47 @@ export function SettingsView({
             }
           />
         </label>
+
+        <label className="row-between small">
+          <span>Subtítulos por turno en prácticas de voz</span>
+          <input
+            type="checkbox"
+            checked={profile.subtitles_enabled}
+            onChange={(e) =>
+              void patchProfile({ subtitles_enabled: e.target.checked })
+            }
+          />
+        </label>
+      </div>
+
+      <div className="card stack-sm">
+        <div className="row-between">
+          <div className="row gap-xs">
+            <Target size={17} color="var(--accent)" />
+            <h3>Objetivo personal y ruta de estudio</h3>
+          </div>
+          <span className="badge badge-info">
+            {getLearningGoalMeta(profile.learning_goal).shortLabelEs}
+          </span>
+        </div>
+        <div className="muted tiny">
+          Adapta tu plan diario de ~10 minutos, los ejemplos del tutor y las recomendaciones de roleplays manteniendo tu nivel CEFR ({profile.cefr_level}).
+        </div>
+        <div className="goal-grid">
+          {LEARNING_GOAL_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`goal-card ${
+                profile.learning_goal === opt.id ? 'active' : ''
+              }`}
+              onClick={() => void patchProfile({ learning_goal: opt.id })}
+            >
+              <strong className="small">{opt.labelEs}</strong>
+              <span className="muted tiny">{opt.descriptionEs}</span>
+            </button>
+          ))}
+        </div>
 
         <textarea
           className="textarea"

@@ -23,6 +23,21 @@ const api: DesktopTutorApi = {
     ipcRenderer.invoke('tutor:evaluateShadowingAttempt', params),
   summarizeSession: (params) =>
     ipcRenderer.invoke('tutor:summarizeSession', params),
+  saveLocalSessionSummary: (params) =>
+    ipcRenderer.invoke('tutor:saveLocalSessionSummary', params),
+  toggleDailyPlanStep: (params) =>
+    ipcRenderer.invoke('tutor:toggleDailyPlanStep', params),
+  listPronunciationData: () =>
+    ipcRenderer.invoke('tutor:listPronunciationData'),
+  recordPronunciationPractice: (params) =>
+    ipcRenderer.invoke('tutor:recordPronunciationPractice', params),
+  evaluatePronunciationAudio: (params) =>
+    ipcRenderer.invoke('tutor:evaluatePronunciationAudio', params),
+  listCustomRoleplays: () => ipcRenderer.invoke('tutor:listCustomRoleplays'),
+  createCustomRoleplay: (draft) =>
+    ipcRenderer.invoke('tutor:createCustomRoleplay', draft),
+  deleteCustomRoleplay: (scenarioId) =>
+    ipcRenderer.invoke('tutor:deleteCustomRoleplay', scenarioId),
   synthesizeGeminiTts: (params) =>
     ipcRenderer.invoke('tutor:synthesizeGeminiTts', params),
   getKokoroStatus: () => ipcRenderer.invoke('tutor:getKokoroStatus'),

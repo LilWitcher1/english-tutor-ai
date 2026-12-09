@@ -1,6 +1,6 @@
 import type { SqlDatabase } from './types';
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const INIT_PRAGMAS_SQL = `
 PRAGMA journal_mode = WAL;
@@ -494,6 +494,78 @@ export async function applyMigrations(db: SqlDatabase): Promise<void> {
       await db.runAsync(
         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
         [10, nowIso]
+      );
+    });
+  }
+
+  if (currentVersion < 11) {
+    await db.withTransactionAsync(async () => {
+      const profileColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(user_profile)'
+      );
+      const hasLearningGoal = profileColumns.some(
+        (col) => col.name === 'learning_goal'
+      );
+      const hasSubtitlesEnabled = profileColumns.some(
+        (col) => col.name === 'subtitles_enabled'
+      );
+
+      if (!hasLearningGoal) {
+        await db.execAsync(
+          "ALTER TABLE user_profile ADD COLUMN learning_goal TEXT NOT NULL DEFAULT 'daily_conversation' CHECK (learning_goal IN ('daily_conversation', 'travel', 'job_interviews', 'professional', 'exams', 'general'));"
+        );
+      }
+      if (!hasSubtitlesEnabled) {
+        await db.execAsync(
+          'ALTER TABLE user_profile ADD COLUMN subtitles_enabled INTEGER NOT NULL DEFAULT 1 CHECK (subtitles_enabled IN (0, 1));'
+        );
+      }
+
+      const summaryColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(session_summaries)'
+      );
+      const hasActionableJson = summaryColumns.some(
+        (col) => col.name === 'actionable_json'
+      );
+      if (!hasActionableJson) {
+        await db.execAsync(
+          'ALTER TABLE session_summaries ADD COLUMN actionable_json TEXT;'
+        );
+      }
+
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS daily_plan_progress (
+          day_key TEXT NOT NULL,
+          step_id TEXT NOT NULL,
+          completed_at TEXT NOT NULL,
+          PRIMARY KEY (day_key, step_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS pronunciation_practice_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          mistake_id INTEGER REFERENCES mistake_bank(id) ON DELETE SET NULL,
+          unit_id TEXT REFERENCES curriculum_units(id) ON DELETE SET NULL,
+          target_text TEXT NOT NULL,
+          pattern_label_es TEXT NOT NULL,
+          passed INTEGER NOT NULL DEFAULT 0 CHECK (passed IN (0, 1)),
+          used_ai_eval INTEGER NOT NULL DEFAULT 0 CHECK (used_ai_eval IN (0, 1)),
+          feedback_es TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pron_log_created
+          ON pronunciation_practice_log (created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS custom_roleplays (
+          id TEXT PRIMARY KEY,
+          scenario_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      await db.runAsync(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [11, nowIso]
       );
     });
   }

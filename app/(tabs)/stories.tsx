@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
@@ -98,6 +99,8 @@ interface StoryReflectionTurn {
 }
 
 export default function StoriesScreen() {
+  const params = useLocalSearchParams<{ storyId?: string; nonce?: string }>();
+  const router = useRouter();
   const { colors } = useAppTheme();
   const styles = useThemedStyles(createStyles);
   const { db, profile, envStatus, refresh } = useDb();
@@ -185,6 +188,17 @@ export default function StoriesScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    const requested =
+      typeof params.storyId === 'string' ? params.storyId.trim() : '';
+    if (!requested) return;
+    const match = MINI_STORIES.find((s) => s.id === requested);
+    if (match) {
+      openStory(match, Boolean(progressMap[match.id]));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.storyId, params.nonce]);
+
   const speakStoryLine = (
     story: MiniStory,
     speakerId: string,
@@ -232,6 +246,21 @@ export default function StoriesScreen() {
         setLoadingTtsId(null);
         setPlayingId(null);
       },
+    });
+  };
+
+  const speakQuickWord = (story: MiniStory, speakerId: string, text: string) => {
+    const clean = text.trim();
+    if (!clean || !profile) return;
+    setLoadingTtsId(null);
+    setPlayingId(null);
+    const voice = getStorySpeakerVoice(story, speakerId);
+    void speakTutorText(clean, {
+      rate: profile.speech_rate,
+      language: voice.accent,
+      engine: 'local_speech',
+      preferredGender: voice.gender,
+      pitch: voice.pitch,
     });
   };
 
@@ -491,6 +520,7 @@ export default function StoriesScreen() {
             }
           : {}),
         extraInstructions: profile.extra_tutor_instructions,
+        tutorAvatarStyle: profile.avatar_style,
       });
 
       const finalUserText =
@@ -622,6 +652,32 @@ export default function StoriesScreen() {
     return (
       <SafeAreaView style={styles.safeArea} edges={['top']}>
         <ScrollView contentContainerStyle={styles.catalogContent}>
+          <Pressable
+            onPress={() => router.replace('/(tabs)/home')}
+            style={{
+              alignSelf: 'flex-start',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 999,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+            }}
+          >
+            <Ionicons name="arrow-back" size={14} color={colors.textPrimary} />
+            <Text
+              style={{
+                color: colors.textPrimary,
+                fontSize: 12,
+                fontWeight: '700',
+              }}
+            >
+              Inicio
+            </Text>
+          </Pressable>
           <View style={styles.catalogHeader}>
             <View style={styles.flex1}>
               <Text style={styles.catalogTitle}>Mini Historias</Text>
@@ -965,6 +1021,9 @@ export default function StoriesScreen() {
                       <InteractiveBotText
                         text={step.textEn}
                         vocabHighlights={step.vocabHighlights}
+                        onSpeakPhrase={(phrase) =>
+                          speakQuickWord(activeStory, step.speakerId, phrase)
+                        }
                       />
                     ) : (
                       <Text style={styles.hiddenAudioText}>
@@ -1200,25 +1259,39 @@ export default function StoriesScreen() {
                       return (
                         <Pressable
                           key={pair.id}
-                          disabled={matched}
                           style={[
                             styles.matchChip,
                             selected && styles.matchChipSelected,
                             matched && styles.matchChipMatched,
                           ]}
-                          onPress={() =>
-                            setSelectedEnId(selected ? null : pair.id)
-                          }
+                          onPress={() => {
+                            speakQuickWord(activeStory, 'narrator', pair.en);
+                            if (!matched) {
+                              setSelectedEnId(selected ? null : pair.id);
+                            }
+                          }}
                         >
                           <Text
                             style={[
                               styles.matchChipText,
+                              styles.flex1,
                               selected && { color: colors.accentText },
                               matched && { color: colors.success },
                             ]}
                           >
                             {pair.en}
                           </Text>
+                          <Ionicons
+                            name="volume-medium-outline"
+                            size={15}
+                            color={
+                              matched
+                                ? colors.success
+                                : selected
+                                  ? colors.accentText
+                                  : colors.textMuted
+                            }
+                          />
                         </Pressable>
                       );
                     })}
@@ -1563,6 +1636,9 @@ export default function StoriesScreen() {
                             <InteractiveBotText
                               text={reflectionTurn.replyEn}
                               vocabHighlights={reflectionTurn.vocabHighlights}
+                              onSpeakPhrase={(phrase) =>
+                                speakQuickWord(activeStory, 'narrator', phrase)
+                              }
                             />
                             <View style={styles.translationBox}>
                               <Text style={styles.translationText}>
@@ -1942,6 +2018,10 @@ const createStyles = (colors: ThemeColors) =>
   matchColumns: { flexDirection: 'row', gap: 8 },
   matchCol: { gap: 7 },
   matchChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
     backgroundColor: colors.surface2,
     borderColor: colors.borderButton,
     borderWidth: 1,

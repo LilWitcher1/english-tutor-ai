@@ -36,7 +36,7 @@ export default function EnvSetupScreen() {
   };
 
   const nextAuthedRoute =
-    profile && !profile.placement_completed ? '/placement' : '/(tabs)/tutor';
+    profile && !profile.placement_completed ? '/placement' : '/(tabs)/home';
 
   return (
     <SafeAreaView style={styles.safeArea}>

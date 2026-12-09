@@ -98,6 +98,30 @@ function registerIpcHandlers(): void {
   ipcMain.handle('tutor:summarizeSession', async (_e, params) =>
     (await ensureBackend()).summarizeSession(params)
   );
+  ipcMain.handle('tutor:saveLocalSessionSummary', async (_e, params) =>
+    (await ensureBackend()).saveLocalSessionSummary(params)
+  );
+  ipcMain.handle('tutor:toggleDailyPlanStep', async (_e, params) =>
+    (await ensureBackend()).toggleDailyPlanStep(params)
+  );
+  ipcMain.handle('tutor:listPronunciationData', async () =>
+    (await ensureBackend()).listPronunciationData()
+  );
+  ipcMain.handle('tutor:recordPronunciationPractice', async (_e, params) =>
+    (await ensureBackend()).recordPronunciationPractice(params)
+  );
+  ipcMain.handle('tutor:evaluatePronunciationAudio', async (_e, params) =>
+    (await ensureBackend()).evaluatePronunciationAudio(params)
+  );
+  ipcMain.handle('tutor:listCustomRoleplays', async () =>
+    (await ensureBackend()).listCustomRoleplays()
+  );
+  ipcMain.handle('tutor:createCustomRoleplay', async (_e, draft) =>
+    (await ensureBackend()).createCustomRoleplay(draft)
+  );
+  ipcMain.handle('tutor:deleteCustomRoleplay', async (_e, scenarioId: string) =>
+    (await ensureBackend()).deleteCustomRoleplay(scenarioId)
+  );
   ipcMain.handle('tutor:synthesizeGeminiTts', async (_e, params) =>
     (await ensureBackend()).synthesizeGeminiTts(params)
   );

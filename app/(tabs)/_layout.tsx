@@ -12,22 +12,35 @@ export default function TabsLayout() {
           backgroundColor: colors.surface1,
           borderTopColor: colors.border,
           borderTopWidth: 1,
-          height: 62,
+          height: 64,
           paddingBottom: 8,
           paddingTop: 6,
         },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.textMuted,
         tabBarLabelStyle: {
-          fontSize: 10.5,
-          fontWeight: '600',
+          fontSize: 11,
+          fontWeight: '700',
         },
       }}
     >
       <Tabs.Screen
+        name="home"
+        options={{
+          title: 'Inicio',
+          tabBarIcon: ({ color, size, focused }) => (
+            <Ionicons
+              name={focused ? 'home' : 'home-outline'}
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
         name="tutor"
         options={{
-          title: 'Tutor',
+          title: 'Practicar',
           tabBarIcon: ({ color, size, focused }) => (
             <Ionicons
               name={focused ? 'mic' : 'mic-outline'}
@@ -51,38 +64,12 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
-        name="stories"
-        options={{
-          title: 'Historias',
-          tabBarIcon: ({ color, size, focused }) => (
-            <Ionicons
-              name={focused ? 'book' : 'book-outline'}
-              size={size}
-              color={typeof color === 'string' ? color : undefined}
-            />
-          ),
-        }}
-      />
-      <Tabs.Screen
-        name="roadmap"
-        options={{
-          title: 'Mapa',
-          tabBarIcon: ({ color, size, focused }) => (
-            <Ionicons
-              name={focused ? 'map' : 'map-outline'}
-              size={size}
-              color={typeof color === 'string' ? color : undefined}
-            />
-          ),
-        }}
-      />
-      <Tabs.Screen
         name="mistakes"
         options={{
-          title: 'Errores',
+          title: 'Pronunc.',
           tabBarIcon: ({ color, size, focused }) => (
             <Ionicons
-              name={focused ? 'alert-circle' : 'alert-circle-outline'}
+              name={focused ? 'volume-high' : 'volume-high-outline'}
               size={size}
               color={typeof color === 'string' ? color : undefined}
             />
@@ -100,6 +87,18 @@ export default function TabsLayout() {
               color={typeof color === 'string' ? color : undefined}
             />
           ),
+        }}
+      />
+      <Tabs.Screen
+        name="stories"
+        options={{
+          href: null,
+        }}
+      />
+      <Tabs.Screen
+        name="roadmap"
+        options={{
+          href: null,
         }}
       />
     </Tabs>

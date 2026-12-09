@@ -129,27 +129,31 @@ describe('Phase 13 — Interactive Plot-Twist Mini-Stories, SQLite V9 & Reflecti
     await applyMigrations(db);
     await seedDatabase(db, loadRealCurriculum());
 
+    const capturedPrompts: string[] = [];
     const clientFactory: GeminiClientFactory = () => ({
       models: {
-        generateContent: async () => ({
-          text: JSON.stringify({
-            transcription_user: 'I once fooled my brother with cheap coffee',
-            reply_en:
-              'Haha, classic trick! Half of flavor is pure expectation anyway.',
-            reply_es:
-              'Jaja, ¡truco clásico! La mitad del sabor es pura expectativa de todas formas.',
-            word_corrections: [],
-            corrections: [],
-            vocab_highlights: [
-              { phrase: 'expectation', translation_es: 'expectativa' },
-            ],
-          }),
-          usageMetadata: {
-            promptTokenCount: 90,
-            candidatesTokenCount: 45,
-            totalTokenCount: 135,
-          },
-        }),
+        generateContent: async (req) => {
+          capturedPrompts.push(JSON.stringify(req.contents));
+          return {
+            text: JSON.stringify({
+              transcription_user: 'I once fooled my brother with cheap coffee',
+              reply_en:
+                'Haha, classic trick! Half of flavor is pure expectation anyway.',
+              reply_es:
+                'Jaja, ¡truco clásico! La mitad del sabor es pura expectativa de todas formas.',
+              word_corrections: [],
+              corrections: [],
+              vocab_highlights: [
+                { phrase: 'expectation', translation_es: 'expectativa' },
+              ],
+            }),
+            usageMetadata: {
+              promptTokenCount: 90,
+              candidatesTokenCount: 45,
+              totalTokenCount: 135,
+            },
+          };
+        },
       },
     });
 
@@ -159,9 +163,20 @@ describe('Phase 13 — Interactive Plot-Twist Mini-Stories, SQLite V9 & Reflecti
       story,
       cefrLevel: 'A2',
       text: 'I once fooled my brother with cheap coffee',
+      tutorAvatarStyle: 'alex',
     });
 
     assert.equal(res.data.reply_en.includes('classic trick'), true);
     assert.equal(res.data.vocab_highlights.length, 1);
+    assert.ok(capturedPrompts[0].includes('You are Alex'));
+    assert.ok(capturedPrompts[0].includes('never call yourself Maya or Nova'));
+
+    await gemini.evaluateStoryReflection({
+      story,
+      cefrLevel: 'A2',
+      text: 'Same story!',
+      tutorAvatarStyle: 'nova',
+    });
+    assert.ok(capturedPrompts[1].includes('You are Nova'));
   });
 });

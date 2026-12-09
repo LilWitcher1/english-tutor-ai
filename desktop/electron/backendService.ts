@@ -21,9 +21,21 @@ import {
   getUnitById,
 } from '../../src/db/repositories/curriculumRepo';
 import {
+  deleteCustomRoleplay,
+  getCustomRoleplayById,
+  listCustomRoleplays,
+  saveCustomRoleplay,
+} from '../../src/db/repositories/customRoleplayRepo';
+import {
+  formatLocalDayKey,
+  getCompletedDailySteps,
+  toggleDailyStepCompleted,
+} from '../../src/db/repositories/dailyPlanRepo';
+import {
   getAllMistakes,
   getMistakeById,
   getMistakeCounts,
+  getPendingMistakes,
 } from '../../src/db/repositories/mistakeRepo';
 import {
   addXpAndUpdateStreak,
@@ -31,6 +43,11 @@ import {
   updateProfileSettings,
   type ProfileSettingsPatch,
 } from '../../src/db/repositories/profileRepo';
+import {
+  listRecentPronunciationAttempts,
+  listTodayPronunciationAttempts,
+  recordPronunciationAttempt,
+} from '../../src/db/repositories/pronunciationRepo';
 import {
   deleteRoleplaySession,
   listSavedRoleplaySessions,
@@ -49,6 +66,7 @@ import {
 import { getMiniStoryById } from '../../src/domain/miniStories';
 import {
   appendActiveTurn,
+  getLatestSessionSummary,
   getRecentActiveTurns,
 } from '../../src/db/repositories/sessionRepo';
 import { getMonthlyUsageSummary } from '../../src/db/repositories/usageRepo';
@@ -59,13 +77,16 @@ import {
   mergeUsedChunks,
   ROLEPLAY_MAX_TURNS,
 } from '../../src/domain/acquisitionHelpers';
+import type { CustomRoleplayDraftInput } from '../../src/domain/customRoleplay';
 import { validateCurriculum } from '../../src/domain/curriculumSchema';
+import { buildDailyPlan } from '../../src/domain/dailyPlanEngine';
 import {
   applyPlacementResult,
   computeLocalPlacementLevel,
   type PlacementState,
 } from '../../src/domain/placementEngine';
 import { applyTurnProgress } from '../../src/domain/progressionEngine';
+import { buildPronunciationExercises } from '../../src/domain/pronunciationEngine';
 import type {
   ExplainAnswerResponse,
   RoleplayTurnResponse,
@@ -118,8 +139,14 @@ import {
   MAX_HISTORY_TURNS,
   type SupportedAudioMimeType,
 } from '../../src/services/promptBuilder';
-import { finalizeSessionIfNeeded } from '../../src/services/sessionLifecycle';
-import { processTurnMistakes } from '../../src/services/srsService';
+import {
+  finalizeSessionIfNeeded,
+  finalizeSessionLocallyFallback,
+} from '../../src/services/sessionLifecycle';
+import {
+  processTurnMistakes,
+  recordMistakeSuccess,
+} from '../../src/services/srsService';
 import type {
   DesktopBootstrapState,
   DesktopDrillStartResult,
@@ -192,20 +219,37 @@ export class DesktopBackendService {
 
   async getBootstrapState(): Promise<DesktopBootstrapState> {
     await this.initialize();
+    const dayKey = formatLocalDayKey();
     const [
       profile,
       currentUnit,
+      allUnits,
       stats,
       mistakeCounts,
+      pendingMistakes,
       monthlyUsage,
       todayHistory,
+      latestSummary,
+      roleplaySessions,
+      storyProgress,
+      customRoleplays,
+      manualSteps,
+      todayPronLogs,
     ] = await Promise.all([
       getProfile(this.db),
       getCurrentUnit(this.db),
+      getAllUnits(this.db),
       getCurriculumStats(this.db),
       getMistakeCounts(this.db),
+      getPendingMistakes(this.db, 10),
       getMonthlyUsageSummary(this.db),
       getTodayChatHistory(this.db),
+      getLatestSessionSummary(this.db),
+      listSavedRoleplaySessions(this.db),
+      listStoryProgress(this.db),
+      listCustomRoleplays(this.db),
+      getCompletedDailySteps(this.db, dayKey),
+      listTodayPronunciationAttempts(this.db, dayKey),
     ]);
 
     let latestTodayChunks: SessionChunkItem[] = [];
@@ -216,6 +260,22 @@ export class DesktopBackendService {
         break;
       }
     }
+
+    const dailyPlan = buildDailyPlan({
+      dayKey,
+      profile,
+      currentUnit,
+      units: allUnits,
+      pendingMistakes,
+      latestSummary,
+      todayUserTurnsCount: todayHistory.filter((h) => h.role === 'user').length,
+      todayPronunciationCount: todayPronLogs.length,
+      roleplaySessions,
+      storyProgress,
+      customRoleplays,
+      manualCompletedStepIds: manualSteps,
+      recentPronunciationLogs: todayPronLogs,
+    });
 
     return {
       profile,
@@ -229,6 +289,7 @@ export class DesktopBackendService {
       dbPath: this.dbPath,
       kokoroStatus: this.kokoroService.getStatus(),
       driveSyncStatus: getDriveSyncStatus(),
+      dailyPlan,
     };
   }
 
@@ -672,6 +733,7 @@ export class DesktopBackendService {
       sessionUid: params.sessionUid,
       unit,
       cefrLevel: profile.cefr_level,
+      learningGoal: profile.learning_goal,
       startedAtMs: params.startedAtMs,
     });
     if (outcome.summarized) {
@@ -685,9 +747,154 @@ export class DesktopBackendService {
     return {
       summarized: outcome.summarized,
       summaryText: outcome.summarized ? outcome.summary.summary_text : null,
+      actionable: outcome.summarized ? outcome.actionable : null,
       newSessionUid: makeUid('sess'),
       bootstrap,
     };
+  }
+
+  async saveLocalSessionSummary(params: {
+    sessionUid: string;
+    unitId: string | null;
+    startedAtMs: number;
+  }) {
+    await this.initialize();
+    const profile = await getProfile(this.db);
+    const unit = params.unitId
+      ? await getUnitById(this.db, params.unitId)
+      : await getCurrentUnit(this.db);
+    const outcome = await finalizeSessionLocallyFallback(this.db, {
+      sessionUid: params.sessionUid,
+      unit,
+      cefrLevel: profile.cefr_level,
+      startedAtMs: params.startedAtMs,
+    });
+    const bootstrap = await this.getBootstrapState();
+    return {
+      summarized: outcome.summarized,
+      summaryText: outcome.summarized ? outcome.summary.summary_text : null,
+      actionable: outcome.summarized ? outcome.actionable : null,
+      newSessionUid: makeUid('sess'),
+      bootstrap,
+    };
+  }
+
+  async toggleDailyPlanStep(params: { dayKey: string; stepId: string }) {
+    await this.initialize();
+    await toggleDailyStepCompleted(this.db, params.dayKey, params.stepId);
+    return this.getBootstrapState();
+  }
+
+  async listPronunciationData() {
+    await this.initialize();
+    const [profile, currentUnit, mistakes, recentLogs] = await Promise.all([
+      getProfile(this.db),
+      getCurrentUnit(this.db),
+      getAllMistakes(this.db),
+      listRecentPronunciationAttempts(this.db, 80),
+    ]);
+    const exercises = buildPronunciationExercises({
+      cefrLevel: profile.cefr_level,
+      currentUnit,
+      mistakes,
+      recentLogs,
+    });
+    return { exercises, recentLogs };
+  }
+
+  async recordPronunciationPractice(params: {
+    mistakeId?: number | null;
+    unitId?: string | null;
+    targetText: string;
+    patternLabelEs: string;
+    passed: boolean;
+    usedAiEval: boolean;
+    feedbackEs?: string | null;
+  }) {
+    await this.initialize();
+    const record = await recordPronunciationAttempt(this.db, {
+      mistakeId: params.mistakeId ?? null,
+      unitId: params.unitId ?? null,
+      targetText: params.targetText,
+      patternLabelEs: params.patternLabelEs,
+      passed: params.passed,
+      usedAiEval: params.usedAiEval,
+      feedbackEs: params.feedbackEs ?? null,
+    });
+
+    let srsResolved = false;
+    if (params.passed && params.mistakeId) {
+      const updated = await recordMistakeSuccess(this.db, params.mistakeId);
+      srsResolved = Boolean(updated?.resolved);
+    }
+
+    if (params.passed) {
+      await addXpAndUpdateStreak(this.db, 5);
+    }
+
+    const bootstrap = await this.getBootstrapState();
+    return { record, srsResolved, bootstrap };
+  }
+
+  async evaluatePronunciationAudio(params: {
+    unitId?: string | null;
+    targetText: string;
+    text?: string;
+    audio?: {
+      base64: string;
+      mimeType: SupportedAudioMimeType;
+      durationMs: number;
+    };
+  }) {
+    await this.initialize();
+    const profile = await getProfile(this.db);
+    const unit = params.unitId
+      ? await getUnitById(this.db, params.unitId)
+      : await getCurrentUnit(this.db);
+    const packet = await buildContextPacketFromDb(this.db, {
+      practiceMode: 'shadowing',
+      overrideUnit: unit,
+    });
+    const gemini = this.createGemini(profile);
+    const res = await gemini.evaluateShadowingAttempt({
+      packet,
+      targetPhrase: params.targetText,
+      text: params.text,
+      audio: params.audio,
+    });
+    const bootstrap = await this.getBootstrapState();
+    return { data: res.data, bootstrap };
+  }
+
+  async listCustomRoleplays(): Promise<RoleplayScenario[]> {
+    await this.initialize();
+    return listCustomRoleplays(this.db);
+  }
+
+  async createCustomRoleplay(draft: CustomRoleplayDraftInput): Promise<{
+    scenario: RoleplayScenario;
+    bootstrap: DesktopBootstrapState;
+  }> {
+    await this.initialize();
+    const profile = await getProfile(this.db);
+    const gemini = this.createGemini(profile);
+    const generated = await gemini.generateCustomRoleplay({
+      draft,
+      cefrLevel: profile.cefr_level,
+      baseAccent: profile.base_accent,
+      learningGoal: profile.learning_goal,
+    });
+    const scenario = await saveCustomRoleplay(this.db, generated.data);
+    const bootstrap = await this.getBootstrapState();
+    return { scenario, bootstrap };
+  }
+
+  async deleteCustomRoleplay(
+    scenarioId: string
+  ): Promise<DesktopBootstrapState> {
+    await this.initialize();
+    await deleteCustomRoleplay(this.db, scenarioId);
+    return this.getBootstrapState();
   }
 
   async synthesizeGeminiTts(params: {
@@ -879,7 +1086,9 @@ export class DesktopBackendService {
     bootstrap: DesktopBootstrapState;
   }> {
     await this.initialize();
-    const scenario = getRoleplayScenarioById(scenarioId);
+    const scenario =
+      getRoleplayScenarioById(scenarioId) ??
+      (await getCustomRoleplayById(this.db, scenarioId));
     if (!scenario) {
       throw new Error(`No existe el escenario de roleplay "${scenarioId}".`);
     }
@@ -889,6 +1098,7 @@ export class DesktopBackendService {
       scenario,
       cefrLevel: profile.cefr_level,
       extraInstructions: profile.extra_tutor_instructions,
+      tutorAvatarStyle: profile.avatar_style,
     });
     const bootstrap = await this.getBootstrapState();
     return {
@@ -920,7 +1130,9 @@ export class DesktopBackendService {
     bootstrap: DesktopBootstrapState;
   }> {
     await this.initialize();
-    const scenario = getRoleplayScenarioById(params.scenarioId);
+    const scenario =
+      getRoleplayScenarioById(params.scenarioId) ??
+      (await getCustomRoleplayById(this.db, params.scenarioId));
     if (!scenario) {
       throw new Error(
         `No existe el escenario de roleplay "${params.scenarioId}".`
@@ -936,6 +1148,7 @@ export class DesktopBackendService {
       text: params.text,
       audio: params.audio,
       extraInstructions: profile.extra_tutor_instructions,
+      tutorAvatarStyle: profile.avatar_style,
     });
 
     const finalUserText =
@@ -1076,6 +1289,7 @@ export class DesktopBackendService {
       text: params.text,
       audio: params.audio,
       extraInstructions: profile.extra_tutor_instructions,
+      tutorAvatarStyle: profile.avatar_style,
     });
     const finalUserText =
       res.data.transcription_user.trim() || params.text?.trim() || '(Audio)';

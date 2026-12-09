@@ -13,6 +13,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../src/components/AudioWaveform';
 import { useDb } from '../src/db/DbProvider';
+import { updateProfileSettings } from '../src/db/repositories/profileRepo';
+import { LEARNING_GOAL_OPTIONS } from '../src/domain/learningGoals';
 import {
   applyPlacementResult,
   computeLocalPlacementLevel,
@@ -26,7 +28,7 @@ import {
   type ApplyPlacementResultOutput,
   type PlacementState,
 } from '../src/domain/placementEngine';
-import type { CEFRLevel } from '../src/domain/types';
+import type { CEFRLevel, LearningGoal } from '../src/domain/types';
 import {
   createManualAudioRecorder,
   type RecordedAudioClip,
@@ -58,6 +60,10 @@ export default function PlacementScreen() {
   const styles = useThemedStyles(createStyles);
 
   const [stage, setStage] = useState<ScreenStage>('intro');
+  const [selectedGoal, setSelectedGoal] = useState<LearningGoal>(
+    profile?.learning_goal ?? 'daily_conversation'
+  );
+  const [savingGoal, setSavingGoal] = useState(false);
   const [state, setState] = useState<PlacementState>(() =>
     createPlacementState()
   );
@@ -192,6 +198,7 @@ export default function PlacementScreen() {
     setErrorText(null);
     setStage('evaluating');
     try {
+      await updateProfileSettings(db, { learning_goal: selectedGoal });
       const applied = await applyPlacementResult(db, { cefrLevel: 'A0' });
       await refresh();
       setResultInfo({
@@ -208,8 +215,19 @@ export default function PlacementScreen() {
     }
   };
 
-  const handleStartAdaptive = () => {
+  const handleStartAdaptive = async () => {
     setErrorText(null);
+    if (db) {
+      setSavingGoal(true);
+      try {
+        await updateProfileSettings(db, { learning_goal: selectedGoal });
+        await refresh();
+      } catch {
+        // Non-fatal: placement test still continues
+      } finally {
+        setSavingGoal(false);
+      }
+    }
     setState(createPlacementState());
     setSpeakingIndex(0);
     setSpeakingDraft('');
@@ -338,13 +356,42 @@ export default function PlacementScreen() {
               nivel quedarán marcadas automáticamente como dominadas.
             </Text>
 
+            <Text style={styles.goalSectionLabel}>
+              1. ¿Cuál es tu objetivo principal con el inglés?
+            </Text>
+            <View style={styles.goalGrid}>
+              {LEARNING_GOAL_OPTIONS.map((opt) => {
+                const active = selectedGoal === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    style={[styles.goalChip, active && styles.goalChipActive]}
+                    onPress={() => setSelectedGoal(opt.id)}
+                  >
+                    <Text
+                      style={[
+                        styles.goalChipTitle,
+                        active && styles.goalChipTitleActive,
+                      ]}
+                    >
+                      {opt.labelEs}
+                    </Text>
+                    <Text style={styles.goalChipDesc}>{opt.descriptionEs}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
             <Pressable
               style={styles.primaryButton}
-              onPress={handleStartAdaptive}
+              disabled={savingGoal}
+              onPress={() => void handleStartAdaptive()}
             >
               <Ionicons name="sparkles-outline" size={20} color={colors.onAccent} />
               <Text style={styles.primaryButtonText}>
-                Iniciar examen adaptativo (10 pasos)
+                {savingGoal
+                  ? 'Guardando objetivo...'
+                  : 'Iniciar examen adaptativo (10 pasos)'}
               </Text>
             </Pressable>
 
@@ -570,10 +617,10 @@ export default function PlacementScreen() {
 
             <Pressable
               style={styles.primaryButton}
-              onPress={() => router.replace('/(tabs)/tutor')}
+              onPress={() => router.replace('/(tabs)/home')}
             >
               <Text style={styles.primaryButtonText}>
-                Ir a mi Sesión de Tutor →
+                Ir a mi Inicio →
               </Text>
             </Pressable>
           </View>
@@ -875,5 +922,39 @@ const createStyles = (colors: ThemeColors) =>
       color: colors.danger,
       fontSize: 13,
       fontWeight: '600',
+    },
+    goalSectionLabel: {
+      color: colors.textPrimary,
+      fontSize: 13.5,
+      fontWeight: '800',
+      marginTop: 4,
+    },
+    goalGrid: {
+      gap: 8,
+    },
+    goalChip: {
+      backgroundColor: colors.card,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      padding: 11,
+      gap: 3,
+    },
+    goalChipActive: {
+      backgroundColor: colors.accentSoft,
+      borderColor: colors.accent,
+    },
+    goalChipTitle: {
+      color: colors.textPrimary,
+      fontSize: 13.5,
+      fontWeight: '700',
+    },
+    goalChipTitleActive: {
+      color: colors.accentText,
+    },
+    goalChipDesc: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 17,
     },
   });

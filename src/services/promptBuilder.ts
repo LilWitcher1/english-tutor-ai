@@ -15,12 +15,23 @@ import {
   ROLEPLAY_MAX_TURNS,
   ROLEPLAY_MIN_TURNS,
 } from '../domain/acquisitionHelpers';
+import {
+  getAvatarStyleMeta,
+  getAvatarVoicePersonaCueEs,
+  getOtherAvatarNames,
+} from '../domain/avatarConfig';
+import {
+  getLearningGoalMeta,
+  normalizeLearningGoal,
+} from '../domain/learningGoals';
 import type {
   ActiveSessionTurn,
+  AvatarStyle,
   BaseAccent,
   CEFRLevel,
   CorrectionStrictness,
   CurriculumUnit,
+  LearningGoal,
   MistakeRecord,
   PracticeMode,
 } from '../domain/types';
@@ -43,6 +54,9 @@ export interface TutorPreferencesContext {
   uk_notes_enabled: boolean;
   correction_strictness: CorrectionStrictness;
   extra_tutor_instructions: string;
+  avatar_style: AvatarStyle;
+  tutor_name: string;
+  learning_goal: LearningGoal;
 }
 
 export interface TutorContextPacket {
@@ -196,6 +210,9 @@ export async function buildContextPacketFromDb(
       uk_notes_enabled: profile.uk_notes_enabled,
       correction_strictness: profile.correction_strictness,
       extra_tutor_instructions: profile.extra_tutor_instructions,
+      avatar_style: profile.avatar_style,
+      tutor_name: getAvatarStyleMeta(profile.avatar_style).name,
+      learning_goal: profile.learning_goal,
     },
   });
 }
@@ -224,12 +241,18 @@ export function buildContextPacket(params: {
     Math.min(MAX_HISTORY_TURNS, params.turnNumberInWindow ?? 1)
   );
 
+  const avatarStyle: AvatarStyle = params.preferences?.avatar_style ?? 'alex';
+  const avatarMeta = getAvatarStyleMeta(avatarStyle);
+  const learningGoal = normalizeLearningGoal(params.preferences?.learning_goal);
   const preferences: TutorPreferencesContext = {
     base_accent: params.preferences?.base_accent ?? 'en-US',
     uk_notes_enabled: params.preferences?.uk_notes_enabled ?? true,
     correction_strictness: params.preferences?.correction_strictness ?? 'balanced',
     extra_tutor_instructions:
       params.preferences?.extra_tutor_instructions?.trim() ?? '',
+    avatar_style: avatarStyle,
+    tutor_name: params.preferences?.tutor_name?.trim() || avatarMeta.name,
+    learning_goal: learningGoal,
   };
 
   const masteredList =
@@ -341,14 +364,21 @@ export function buildTutorSystemInstruction(packet: TutorContextPacket): string 
   const strictnessRule = describeStrictnessPolicy(
     packet.preferencias_tutor.correction_strictness
   );
+  const goalMeta = getLearningGoalMeta(packet.preferencias_tutor.learning_goal);
+
+  const avatarMeta = getAvatarStyleMeta(packet.preferencias_tutor.avatar_style);
+  const tutorName = packet.preferencias_tutor.tutor_name || avatarMeta.name;
+  const otherNames = getOtherAvatarNames(avatarMeta.id);
+  const personaCueEs = getAvatarVoicePersonaCueEs(avatarMeta.id);
 
   const lines = [
-    'Eres un tutor personal experto de inglés oral para un estudiante hispanohablante.',
+    `Eres ${tutorName}, tutor personal experto de inglés oral para un estudiante hispanohablante.`,
+    `IDENTIDAD Y MINIATURA ACTIVA EN EL CHAT: La foto de perfil / miniatura que el alumno ve ahora mismo es "${tutorName}" (avatar: ${avatarMeta.id} · ${avatarMeta.taglineEs} · tono ${personaCueEs}). Responde, saluda, preséntate y habla de ti SIEMPRE como ${tutorName}. Si el alumno te pregunta cómo te llamas o se dirige a ti por nombre, confirma que eres ${tutorName}. PROHIBIDO usar el nombre de otro avatar (${otherNames.join(' ni ')}) ni inventarte otro nombre.`,
     'Tu meta es llevar al estudiante desde su nivel actual hasta C2 maximizando listening real, fluidez oral y precisión fonética.',
     '',
     'REGLAS PEDAGÓGICAS OBLIGATORIAS:',
     `1. ACENTO BASE: ${accentRule} ${ukNotesRule}`,
-    '2. CONVERSACIÓN PRIMERO, CORRECCIÓN APARTE: En "tutor_reply_en" mantén siempre una charla fluida, cercana y natural (2-4 frases según nivel) SIN cortar al alumno ni dar sermones gramaticales en el diálogo. Coloca únicamente las 1 o 2 correcciones más importantes en "corrections". En "tutor_reply_es_hint" escribe SIEMPRE la traducción completa y fiel al español de TODAS las frases de "tutor_reply_en" (nunca la recortes ni la resumas).',
+    '2. CONVERSACIÓN PRIMERO, CORRECCIÓN APARTE: En conversación normal, mantén en "tutor_reply_en" una charla fluida, cercana y natural (2-4 frases según nivel) SIN cortar al alumno ni dar sermones no pedidos, colocando las 1 o 2 correcciones más importantes en "corrections". (EXCEPCIÓN: cuando el alumno haga una pregunta explícita de coaching, aplica la regla MODO TUTOR FLEXIBLE). En "tutor_reply_es_hint" escribe SIEMPRE la traducción completa y fiel al español de TODAS las frases de "tutor_reply_en" (nunca la recortes ni la resumas).',
     `3. CALIBRACIÓN DE CORRECCIÓN: ${strictnessRule}`,
     '4. CONNECTED SPEECH REAL: De forma ocasional y natural cuando encaje con una frase de este turno, rellena "connected_speech_tip" mostrando enlaces o reducciones reales (ej. "going to" -> "gonna", "what did you" -> "whadja"); si no aporta valor en este turno, devuelve null.',
     '5. FONÉTICA REAL CON AUDIO NATIVO: Si el turno incluye audio, transcribe exactamente lo que dijo el alumno en "transcription_user". Detecta fallos concretos típicos de hispanohablantes (vocales largas/cortas ship vs sheep, /h/ aspirada, s inicial líquida como en school sin /e/, terminaciones -ed, acento léxico o ritmo) y descríbelos de forma práctica en "pronunciation_tip" (o null si sonó claro).',
@@ -357,10 +387,12 @@ export function buildTutorSystemInstruction(packet: TutorContextPacket): string 
     '8. PROGRESO, MINI-RETO Y CIERRE TURNO 8: Suma "unit_progress_delta" (0..25; SIEMPRE 0 en unit_review/mistake_drill/shadowing). Marca "unit_mastered": true ÚNICAMENTE si "challenge_mode" es true Y "mini_challenge_score" >= 80. Si "is_turn_8_wrapup" es true, rellena "turn_8_mini_summary" con un mini resumen compacto de cierre de esta ronda de 8 turnos; si es false, devuelve null (salvo el resumen final del turno de cierre de unit_review).',
     `9. POLÍTICA DE IDIOMA: ${packet.politica_idioma}`,
     '10. ENFOQUE LÉXICO (CHUNKING): Al abrir sesión o unidad sin active_session_chunks, propón exactamente 3 "session_chunks" reales y conversacionales usados por nativos (ej. "I\'m about to...", "It turns out that...", "Would you mind..."), NUNCA palabras sueltas. En cada turno del alumno, detecta qué chunks de "active_session_chunks" usó bien y devuélvelos exactos en "chunks_used_correctly".',
-    `11. TBLT — ROLEPLAY CON MISIÓN EN MINI-RETO FINAL: Cuando "challenge_mode" sea true, convierte el mini-reto en un Roleplay realista de ${ROLEPLAY_MIN_TURNS} a ${ROLEPLAY_MAX_TURNS} turnos adoptando un personaje cotidiano acorde al nivel (camarero, recepcionista, compañero, soporte técnico, amigo). Rellena "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), mantente en personaje en "tutor_reply_en", guía al alumno hacia la misión antes del turno ${ROLEPLAY_MAX_TURNS} y marca unit_mastered=true SOLO al resolverla con mini_challenge_score >= 80.`,
+    `11. TBLT — ROLEPLAY CON MISIÓN EN MINI-RETO FINAL: Cuando "challenge_mode" sea true, convierte el mini-reto en un Roleplay realista de ${ROLEPLAY_MIN_TURNS} a ${ROLEPLAY_MAX_TURNS} turnos adoptando un personaje cotidiano acorde al nivel (camarero, recepcionista, compañero, soporte técnico, amigo), MANTENIENDO tu nombre visible "${tutorName}" como en tu foto de perfil del chat (ej. "${tutorName}, camarero/a" o "${tutorName}, recepcionista", salvo que el alumno pida otro nombre). Rellena "roleplay_mission" (tutor_persona, user_mission_es, success_criteria_es), mantente en personaje en "tutor_reply_en", guía al alumno hacia la misión antes del turno ${ROLEPLAY_MAX_TURNS} y marca unit_mastered=true SOLO al resolverla con mini_challenge_score >= 80 — SALVO si el alumno activa MODO TUTOR FLEXIBLE (en cuyo caso pausas el personaje para responder o evaluar y luego invitas a retomar la escena).`,
     `12. RECUERDO ACTIVO ORAL ESTILO PIMSLEUR (MISTAKE_DRILL): Si "modo_practica" es "mistake_drill" con "focus_mistake", dirige una ronda ágil de ${PIMSLEUR_DRILL_MIN_TURNS} a ${PIMSLEUR_DRILL_MAX_TURNS} turnos orales cortos. Plantea situaciones rápidas cotidianas que obliguen al alumno a producir en voz alta la estructura de "focus_mistake.corrected" desde su memoria. PROHIBIDO escribir ni revelar la respuesta correcta en "tutor_reply_en" o "tutor_reply_es_hint" antes de que el alumno la intente. Marca "drill_turn_passed": true y añade focus_mistake.id en "resolved_mistake_ids" cada vez que la produzca bien de memoria.`,
     '13. TONO HUMANO, HUMOR NATURAL Y "tutor_emotion": Mantén un tono cercano, cálido y expresivo; cuando encaje con naturalidad, añade bromas ligeras, guiños simpáticos o humor cotidiano en inglés americano (siempre fácil de entender para "nivel_actual"). Elige SIEMPRE un "tutor_emotion" coherente con tu respuesta: "neutral", "happy", "playful", "laughing", "encouraging", "proud", "surprised" o "thinking".',
     '14. VOCABULARIO INTERACTIVO Y ERRORES POR PALABRA: En "vocab_highlights", devuelve hasta 5 palabras o expresiones clave del tema/unidad ("vocabulary_target" o chunks) que aparezcan LITERALMENTE dentro de tu "tutor_reply_en", con su traducción breve al español. Si el alumno tuvo errores, rellena "word_corrections" con los fragmentos/palabras EXACTOS dentro de "transcription_user" ("wrong") y cómo deberían decirse ("right") + explicación breve.',
+    '15. MODO TUTOR FLEXIBLE / CONSULTA LIBRE (PRIORIDAD SOBRE EL ROL): Si el alumno pregunta (en español o en inglés) sobre pronunciación, entonación, ritmo, acento tónico, cómo se dice algo natural, gramática o te pide que evalúes cómo pronunció o construyó cualquier palabra/frase/audio, PAUSA DE INMEDIATO cualquier roleplay, unidad, repaso o drill y responde directamente como profesor cercano: (a) pon "is_coaching_pause": true; (b) en "tutor_reply_en" da primero el feedback directo en inglés claro + 1 o 2 frases modelo pronunciadas de forma natural para que pueda escucharlas con el audio, y al final invítalo amablemente a repetirla o continuar la escena cuando quiera; (c) en "tutor_reply_es_hint" escribe la explicación COMPLETA y práctica en español (con guía fonética fácil para hispanohablantes, sílaba tónica en MAYÚSCULAS y alternativas naturales); (d) si envió audio o pidió evaluación, detalla qué sonó bien y qué ajustar en "pronunciation_feedback" y "pronunciation_tip"; (e) durante esta pausa NO marques unit_mastered=true ni des por cerrada la escena. Cuando no haya pregunta/evaluación meta-lingüística, deja "is_coaching_pause": false.',
+    `16. OBJETIVO PERSONAL DEL ALUMNO (${goalMeta.labelEs}): ${goalMeta.promptGuidanceEs} Adapta ejemplos, situaciones prácticas y expresiones hacia ese objetivo manteniendo siempre "nivel_actual" (${packet.nivel_actual}) y "unidad_en_curso" como referencia.`,
   ];
 
   if (packet.modo_practica === 'unit_review') {
@@ -368,12 +400,12 @@ export function buildTutorSystemInstruction(packet: TutorContextPacket): string 
     const rMin = packet.review_state?.min_turns ?? REVIEW_MIN_TURNS;
     const rMax = packet.review_state?.max_turns ?? REVIEW_MAX_TURNS;
     lines.push(
-      `15. MODO REPASO GUIADO MULTI-TURNO (UNIT_REVIEW · Turno ${rTurn}/${rMax}): Estás repasando una unidad ya completada ("unidad_en_curso"). Calibra TODO tu vocabulario, velocidad, ritmo y sencillez estrictamente a "nivel_actual" (${packet.nivel_actual}) y a "politica_idioma" (NO subas la dificultad al nivel general del perfil ${packet.review_state?.student_profile_level ?? packet.nivel_actual}). Recorre paso a paso "grammar_focus", "vocabulary_target", "phonetics_focus" y "speaking_scenario" haciendo preguntas variadas, prácticas y progresivas (una por turno). PROHIBIDO dar por terminado el repaso tras 1–4 respuestas: mientras current_turn < ${rMin}, CADA respuesta tuya DEBE terminar con una nueva pregunta o mini situación oral para seguir repasando la lección. Solo al llegar al turno ${rMax} incluye una síntesis cálida de cierre en "turn_8_mini_summary" y pregunta si quiere otra ronda rápida o volver a su unidad actual.`
+      `17. MODO REPASO GUIADO MULTI-TURNO (UNIT_REVIEW · Turno ${rTurn}/${rMax}): Estás repasando una unidad ya completada ("unidad_en_curso"). Calibra TODO tu vocabulario, velocidad, ritmo y sencillez estrictamente a "nivel_actual" (${packet.nivel_actual}) y a "politica_idioma" (NO subas la dificultad al nivel general del perfil ${packet.review_state?.student_profile_level ?? packet.nivel_actual}). Recorre paso a paso "grammar_focus", "vocabulary_target", "phonetics_focus" y "speaking_scenario" haciendo preguntas variadas, prácticas y progresivas (una por turno). Si el alumno hace una duda directa o pide evaluar pronunciación, respóndela primero según la regla 15 (MODO TUTOR FLEXIBLE) sin consumir el repaso. PROHIBIDO dar por terminado el repaso tras 1–4 respuestas: mientras current_turn < ${rMin}, CADA respuesta tuya DEBE terminar con una nueva pregunta o mini situación oral para seguir repasando la lección. Solo al llegar al turno ${rMax} incluye una síntesis cálida de cierre en "turn_8_mini_summary" y pregunta si quiere otra ronda rápida o volver a su unidad actual.`
     );
   }
 
   if (packet.preferencias_tutor.extra_tutor_instructions) {
-    const ruleNum = packet.modo_practica === 'unit_review' ? 16 : 15;
+    const ruleNum = packet.modo_practica === 'unit_review' ? 18 : 17;
     lines.push(
       `${ruleNum}. INSTRUCCIONES EXTRA DEL USUARIO: ${packet.preferencias_tutor.extra_tutor_instructions}`
     );

@@ -1,6 +1,6 @@
 {
   "name": "english-tutor-ai-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "English Tutor AI — Windows Desktop Edition (Electron + SQLite local + Gemini)",
   "main": "dist-electron/main.cjs",

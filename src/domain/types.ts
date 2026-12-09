@@ -30,14 +30,17 @@ export type TutorEmotion = (typeof TUTOR_EMOTIONS)[number];
 export const AVATAR_STYLES = ['alex', 'maya', 'nova'] as const;
 export type AvatarStyle = (typeof AVATAR_STYLES)[number];
 export type AvatarState = 'idle' | 'listening' | 'thinking' | 'speaking';
-export const APP_THEMES = [
-  'oscuro',
-  'claro',
-  'claro_calido',
-  'azul',
-  'classic_old',
-] as const;
+export const APP_THEMES = ['oscuro', 'claro'] as const;
 export type AppThemeId = (typeof APP_THEMES)[number];
+export const LEARNING_GOALS = [
+  'daily_conversation',
+  'travel',
+  'job_interviews',
+  'professional',
+  'exams',
+  'general',
+] as const;
+export type LearningGoal = (typeof LEARNING_GOALS)[number];
 export type ApiCallType =
   | 'tutor_greeting'
   | 'tutor_turn'
@@ -102,6 +105,8 @@ export interface UserProfile {
   avatar_enabled: boolean;
   avatar_style: AvatarStyle;
   app_theme: AppThemeId;
+  learning_goal: LearningGoal;
+  subtitles_enabled: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -140,6 +145,26 @@ export interface MistakeRecord {
   created_at: string;
 }
 
+export interface SessionReviewItem {
+  item: string;
+  reason_es: string;
+}
+
+export interface ActionableSessionSummary {
+  summary_text: string;
+  strengths_es: string[];
+  improvements_es: string[];
+  review_items: SessionReviewItem[];
+  next_session_recommendation_es: string;
+  source: 'gemini' | 'local';
+  factual_stats: {
+    duration_seconds: number;
+    turns_count: number;
+    user_turns_count: number;
+    mistakes_logged_count: number;
+  };
+}
+
 export interface SessionSummary {
   id: number;
   unit_id: string | null;
@@ -147,9 +172,28 @@ export interface SessionSummary {
   summary_text: string;
   understood_well: string | null;
   pending_topics: string | null;
+  actionable_json?: string | null;
   turns_count: number;
   duration_seconds: number;
   created_at: string;
+}
+
+export interface PronunciationPracticeRecord {
+  id: number;
+  mistake_id: number | null;
+  unit_id: string | null;
+  target_text: string;
+  pattern_label_es: string;
+  passed: boolean;
+  used_ai_eval: boolean;
+  feedback_es: string | null;
+  created_at: string;
+}
+
+export interface DailyPlanStepRecord {
+  day_key: string;
+  step_id: string;
+  completed_at: string;
 }
 
 export interface ApiUsageRecord {

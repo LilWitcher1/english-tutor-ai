@@ -1,21 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { Animated, StyleSheet, Text, View } from 'react-native';
-import Svg, {
-  Circle,
-  Ellipse,
-  G,
-  Line,
-  Path,
-  Polygon,
-  Rect,
-} from 'react-native-svg';
+import {
+  Animated,
+  Image,
+  StyleSheet,
+  Text,
+  View,
+  type ImageSourcePropType,
+} from 'react-native';
 import {
   AVATAR_STATE_LABELS_ES,
   EMOTION_LABELS_ES,
   getAvatarStyleMeta,
   getExpressionGeometry,
-  type EyeShape,
-  type MouthShape,
 } from '../domain/avatarConfig';
 import type {
   AvatarState,
@@ -28,206 +24,26 @@ import {
   type ThemeColors,
 } from '../theme/colors';
 
+const AVATAR_PORTRAIT: Record<AvatarStyle, ImageSourcePropType> = {
+  alex: require('../../assets/avatars/alex.png'),
+  maya: require('../../assets/avatars/maya.png'),
+  nova: require('../../assets/avatars/nova.png'),
+};
+
 interface TutorAvatarProps {
   style: AvatarStyle;
   state: AvatarState;
   emotion: TutorEmotion;
   audioLevel?: number;
-  size?: 'compact' | 'preview';
+  size?: 'compact' | 'preview' | 'hero';
   showMeta?: boolean;
 }
 
-function renderEye(
-  cx: number,
-  cy: number,
-  shape: EyeShape,
-  isBot: boolean,
-  accentColor: string,
-  browOffset: number,
-  tiltDeg: number
-) {
-  const eyeStroke = isBot ? accentColor : '#0F172A';
-  const browY = cy - 11 + browOffset;
-
-  return (
-    <G>
-      {!isBot ? (
-        <G transform={`rotate(${tiltDeg}, ${cx}, ${browY})`}>
-          <Path
-            d={`M ${cx - 8} ${browY} Q ${cx} ${browY - 3} ${cx + 8} ${browY}`}
-            stroke="#1E293B"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            fill="none"
-          />
-        </G>
-      ) : null}
-
-      {shape === 'closed' ? (
-        <Path
-          d={`M ${cx - 7} ${cy + 1} Q ${cx} ${cy + 5} ${cx + 7} ${cy + 1}`}
-          stroke={eyeStroke}
-          strokeWidth={2.6}
-          strokeLinecap="round"
-          fill="none"
-        />
-      ) : shape === 'wink' ? (
-        <Path
-          d={`M ${cx - 7} ${cy + 1} Q ${cx} ${cy - 4} ${cx + 7} ${cy + 1}`}
-          stroke={eyeStroke}
-          strokeWidth={2.8}
-          strokeLinecap="round"
-          fill="none"
-        />
-      ) : shape === 'happyArc' ? (
-        <Path
-          d={`M ${cx - 7.5} ${cy + 2} Q ${cx} ${cy - 6} ${cx + 7.5} ${cy + 2}`}
-          stroke={eyeStroke}
-          strokeWidth={2.8}
-          strokeLinecap="round"
-          fill="none"
-        />
-      ) : (
-        <G>
-          <Circle
-            cx={cx}
-            cy={cy}
-            r={shape === 'wide' ? 6.4 : 5.2}
-            fill={eyeStroke}
-          />
-          <Circle
-            cx={cx - 1.6}
-            cy={cy - 1.8}
-            r={shape === 'wide' ? 2.1 : 1.7}
-            fill="#FFFFFF"
-          />
-        </G>
-      )}
-    </G>
-  );
-}
-
-function renderMouth(
-  shape: MouthShape,
-  isBot: boolean,
-  accentColor: string
-) {
-  const stroke = isBot ? accentColor : '#0F172A';
-  const innerFill = isBot ? '#022C22' : '#7F1D1D';
-  const tongueFill = isBot ? accentColor : '#FB7185';
-
-  switch (shape) {
-    case 'flat':
-      return (
-        <Path
-          d="M 49 77 Q 60 76 71 77"
-          stroke={stroke}
-          strokeWidth={2.8}
-          strokeLinecap="round"
-          fill="none"
-        />
-      );
-    case 'gentleSmile':
-      return (
-        <Path
-          d="M 48 75 Q 60 83 72 75"
-          stroke={stroke}
-          strokeWidth={2.8}
-          strokeLinecap="round"
-          fill="none"
-        />
-      );
-    case 'bigSmile':
-      return (
-        <Path
-          d="M 45 73 Q 60 88 75 73"
-          stroke={stroke}
-          strokeWidth={3.1}
-          strokeLinecap="round"
-          fill="none"
-        />
-      );
-    case 'smirk':
-      return (
-        <Path
-          d="M 49 77 Q 63 83 74 71"
-          stroke={stroke}
-          strokeWidth={3}
-          strokeLinecap="round"
-          fill="none"
-        />
-      );
-    case 'laughOpen':
-      return (
-        <G>
-          <Path
-            d="M 45 72 Q 60 72 75 72 Q 73 89 60 89 Q 47 89 45 72 Z"
-            fill={innerFill}
-            stroke={stroke}
-            strokeWidth={2.2}
-          />
-          <Ellipse cx={60} cy={84} rx={7} ry={3.5} fill={tongueFill} />
-        </G>
-      );
-    case 'surprisedO':
-      return (
-        <Ellipse
-          cx={60}
-          cy={78}
-          rx={5.5}
-          ry={7.5}
-          fill={innerFill}
-          stroke={stroke}
-          strokeWidth={2.4}
-        />
-      );
-    case 'speakSmall':
-      return (
-        <Ellipse
-          cx={60}
-          cy={77}
-          rx={6}
-          ry={3.2}
-          fill={innerFill}
-          stroke={stroke}
-          strokeWidth={2.2}
-        />
-      );
-    case 'speakMedium':
-      return (
-        <G>
-          <Ellipse
-            cx={60}
-            cy={77}
-            rx={8.5}
-            ry={5.5}
-            fill={innerFill}
-            stroke={stroke}
-            strokeWidth={2.2}
-          />
-          <Ellipse cx={60} cy={80.5} rx={4.5} ry={2} fill={tongueFill} />
-        </G>
-      );
-    case 'speakWide':
-      return (
-        <G>
-          <Ellipse
-            cx={60}
-            cy={77}
-            rx={10.5}
-            ry={7.2}
-            fill={innerFill}
-            stroke={stroke}
-            strokeWidth={2.2}
-          />
-          <Ellipse cx={60} cy={81.5} rx={6} ry={2.6} fill={tongueFill} />
-        </G>
-      );
-  }
-}
-
+/**
+ * Stitch 3D-clay Tutor Avatar with live reactive frame for idle, listening, thinking & speaking states.
+ */
 export function TutorAvatar({
-  style: avatarStyle,
+  style,
   state,
   emotion,
   audioLevel = 0,
@@ -236,351 +52,163 @@ export function TutorAvatar({
 }: TutorAvatarProps) {
   const { colors } = useAppTheme();
   const styles = useThemedStyles(createStyles);
-  const [isBlinking, setIsBlinking] = useState(false);
-  const [mouthPhase, setMouthPhase] = useState(0);
-
-  const floatAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
+  const [waveTick, setWaveTick] = useState(0);
 
-  // Periodic natural blink timer in idle/speaking/listening/thinking
   useEffect(() => {
-    let blinkTimeout: ReturnType<typeof setTimeout> | null = null;
-    let loopTimer: ReturnType<typeof setTimeout> | null = null;
-    let active = true;
-
-    const scheduleBlink = () => {
-      const delayMs = 2400 + Math.round(Math.random() * 1800);
-      loopTimer = setTimeout(() => {
-        if (!active) return;
-        setIsBlinking(true);
-        blinkTimeout = setTimeout(() => {
-          if (!active) return;
-          setIsBlinking(false);
-          scheduleBlink();
-        }, 140);
-      }, delayMs);
-    };
-
-    scheduleBlink();
-    return () => {
-      active = false;
-      if (loopTimer) clearTimeout(loopTimer);
-      if (blinkTimeout) clearTimeout(blinkTimeout);
-    };
-  }, []);
-
-  // Mouth sync cycling while tutor is actively speaking
-  useEffect(() => {
-    if (state !== 'speaking') {
-      setMouthPhase(0);
+    if (state === 'idle') {
+      pulseAnim.stopAnimation();
+      pulseAnim.setValue(1);
       return;
     }
 
-    setMouthPhase(1);
-    const seq = [1, 2, 1, 3, 2, 0];
-    let idx = 0;
-    const interval = setInterval(() => {
-      idx = (idx + 1) % seq.length;
-      setMouthPhase(seq[idx]);
-    }, 115);
-
-    return () => clearInterval(interval);
-  }, [state]);
-
-  // Subtle floating breath / sway animation
-  useEffect(() => {
+    const targetScale =
+      state === 'speaking' ? 1.045 : state === 'listening' ? 1.055 : 1.025;
+    const period = state === 'speaking' ? 280 : 620;
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(floatAnim, {
-          toValue: state === 'thinking' ? -3 : -2,
-          duration: state === 'speaking' ? 420 : 1200,
+        Animated.timing(pulseAnim, {
+          toValue: targetScale,
+          duration: period,
           useNativeDriver: true,
         }),
-        Animated.timing(floatAnim, {
-          toValue: 0,
-          duration: state === 'speaking' ? 420 : 1200,
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: period,
           useNativeDriver: true,
         }),
       ])
     );
     loop.start();
     return () => loop.stop();
-  }, [floatAnim, state]);
+  }, [pulseAnim, state]);
 
-  // Smooth ring pulse for listening (mic audio level) & speaking
   useEffect(() => {
-    const targetScale =
-      state === 'listening'
-        ? 1 + Math.max(0.03, Math.min(0.12, audioLevel * 0.12))
-        : state === 'speaking'
-          ? 1.04
-          : 1;
+    if (state !== 'speaking') {
+      setWaveTick(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setWaveTick((prev) => (prev + 1) % 6);
+    }, 150);
+    return () => clearInterval(timer);
+  }, [state]);
 
-    Animated.spring(pulseAnim, {
-      toValue: targetScale,
-      useNativeDriver: true,
-      speed: 22,
-      bounciness: 4,
-    }).start();
-  }, [audioLevel, pulseAnim, state]);
+  const meta = getAvatarStyleMeta(style);
+  const effectiveEmotion: TutorEmotion =
+    state === 'thinking' ? 'thinking' : emotion;
+  const expr = getExpressionGeometry(state, effectiveEmotion, false, waveTick);
 
-  const isCompact = size === 'compact';
-  const meta = getAvatarStyleMeta(avatarStyle);
-  const geometry = getExpressionGeometry(state, emotion, isBlinking, mouthPhase);
-  const svgSize = isCompact ? 36 : 96;
+  const pxSize = size === 'hero' ? 86 : size === 'preview' ? 78 : 48;
+  const radius = size === 'hero' ? 22 : size === 'preview' ? 20 : 14;
 
-  const isPositiveEmotion =
-    emotion === 'happy' || emotion === 'proud' || state === 'speaking';
   const pillBg =
-    state === 'listening'
-      ? colors.dangerSoft
-      : state === 'thinking' ||
-          emotion === 'playful' ||
-          emotion === 'laughing' ||
-          emotion === 'surprised'
-        ? colors.warningSoft
-        : isPositiveEmotion
-          ? colors.successSoft
-          : colors.accentSoft;
+    effectiveEmotion === 'playful' || effectiveEmotion === 'laughing'
+      ? colors.warningSoft
+      : effectiveEmotion === 'happy' || effectiveEmotion === 'proud'
+        ? colors.successSoft
+        : colors.accentSoft;
   const pillColor =
-    state === 'listening'
-      ? colors.danger
-      : state === 'thinking' ||
-          emotion === 'playful' ||
-          emotion === 'laughing' ||
-          emotion === 'surprised'
-        ? colors.warning
-        : isPositiveEmotion
-          ? colors.success
-          : colors.accentText;
+    effectiveEmotion === 'playful' || effectiveEmotion === 'laughing'
+      ? colors.warningText
+      : effectiveEmotion === 'happy' || effectiveEmotion === 'proud'
+        ? colors.successText
+        : colors.accentText;
+
+  const barHeights = [0.45, 0.8, 1.0, 0.72, 0.5].map((base, idx) => {
+    const wave = ((waveTick + idx) % 3) * 0.16;
+    const boost = Math.min(0.4, audioLevel * 0.6);
+    return Math.max(4, Math.round(Math.min(1, base * 0.65 + wave + boost) * 12));
+  });
+
+  if (size === 'hero') {
+    return (
+      <Animated.View
+        style={[
+          styles.frameOuter,
+          {
+            width: pxSize,
+            height: pxSize,
+            borderRadius: radius,
+            borderColor: state === 'idle' ? 'rgba(255,255,255,0.28)' : expr.ringColor,
+            transform: [{ scale: pulseAnim }],
+          },
+        ]}
+      >
+        <Image
+          source={AVATAR_PORTRAIT[style] ?? AVATAR_PORTRAIT.alex}
+          style={[styles.portraitImg, { borderRadius: radius - 2 }]}
+          resizeMode="cover"
+          accessibilityLabel={`Avatar ${meta.name}`}
+        />
+        {state === 'speaking' ? (
+          <View style={styles.wavePill}>
+            {barHeights.map((h, i) => (
+              <View
+                key={i}
+                style={[
+                  styles.waveBar,
+                  { height: h, backgroundColor: colors.successSoft },
+                ]}
+              />
+            ))}
+          </View>
+        ) : null}
+      </Animated.View>
+    );
+  }
 
   return (
     <View
       style={[
         styles.wrapper,
-        isCompact ? styles.wrapperCompact : styles.wrapperPreview,
+        size === 'preview' ? styles.wrapperPreview : styles.wrapperCompact,
       ]}
     >
       <Animated.View
         style={[
-          styles.avatarBox,
+          styles.frameOuter,
           {
-            width: svgSize,
-            height: svgSize,
-            transform: [{ translateY: floatAnim }, { scale: pulseAnim }],
+            width: pxSize,
+            height: pxSize,
+            borderRadius: radius,
+            borderColor:
+              state === 'idle' ? colors.border : expr.ringColor,
+            transform: [{ scale: pulseAnim }],
           },
         ]}
       >
-        <Svg width={svgSize} height={svgSize} viewBox="0 0 120 120">
-          {/* Status halo */}
-          <Circle
-            cx={60}
-            cy={60}
-            r={55}
-            fill={colors.bg}
-            stroke={geometry.ringColor}
-            strokeWidth={state === 'idle' ? 2.5 : 4}
-          />
-
-          {/* Style artwork */}
-          {meta.isBot ? (
-            <G>
-              {/* Antenna */}
-              <Line
-                x1={60}
-                y1={12}
-                x2={60}
-                y2={22}
-                stroke={meta.secondaryColor}
-                strokeWidth={3}
-                strokeLinecap="round"
+        <Image
+          source={AVATAR_PORTRAIT[style] ?? AVATAR_PORTRAIT.alex}
+          style={[styles.portraitImg, { borderRadius: radius - 2 }]}
+          resizeMode="cover"
+          accessibilityLabel={`Avatar ${meta.name}`}
+        />
+        {state === 'speaking' ? (
+          <View style={styles.wavePill}>
+            {barHeights.map((h, i) => (
+              <View
+                key={i}
+                style={[
+                  styles.waveBar,
+                  { height: h, backgroundColor: colors.success },
+                ]}
               />
-              <Circle cx={60} cy={10} r={4.5} fill={geometry.ringColor} />
-              {/* Side ear pods */}
-              <Rect
-                x={16}
-                y={50}
-                width={9}
-                height={22}
-                rx={4}
-                fill={meta.primaryColor}
-              />
-              <Rect
-                x={95}
-                y={50}
-                width={9}
-                height={22}
-                rx={4}
-                fill={meta.primaryColor}
-              />
-              {/* Bot chassis & screen visor */}
-              <Rect
-                x={23}
-                y={24}
-                width={74}
-                height={70}
-                rx={24}
-                fill="#1E293B"
-                stroke={meta.secondaryColor}
-                strokeWidth={3}
-              />
-              <Rect
-                x={30}
-                y={33}
-                width={60}
-                height={54}
-                rx={16}
-                fill="#091322"
-                stroke="#334155"
-                strokeWidth={1.5}
-              />
-            </G>
-          ) : (
-            <G>
-              {/* Shoulders / collar */}
-              <Path
-                d="M 25 106 Q 60 88 95 106 Z"
-                fill={meta.primaryColor}
-              />
-              {/* Back hair for Maya */}
-              {avatarStyle === 'maya' ? (
-                <Ellipse
-                  cx={60}
-                  cy={58}
-                  rx={37}
-                  ry={38}
-                  fill={meta.hairColor}
-                />
-              ) : null}
-              {/* Neck */}
-              <Rect
-                x={52}
-                y={82}
-                width={16}
-                height={14}
-                rx={6}
-                fill={meta.skinTone}
-              />
-              {/* Ears */}
-              <Circle cx={28} cy={60} r={6.5} fill={meta.skinTone} />
-              <Circle cx={92} cy={60} r={6.5} fill={meta.skinTone} />
-              {/* Head */}
-              <Ellipse
-                cx={60}
-                cy={58}
-                rx={31}
-                ry={34}
-                fill={meta.skinTone}
-              />
-              {/* Hair top */}
-              {avatarStyle === 'alex' ? (
-                <Path
-                  d="M 29 52 Q 29 22 60 22 Q 91 22 91 52 Q 82 36 62 39 Q 42 35 29 52 Z"
-                  fill={meta.hairColor}
-                />
-              ) : (
-                <Path
-                  d="M 27 54 Q 29 20 60 20 Q 91 20 93 54 Q 76 33 56 38 Q 38 35 27 54 Z"
-                  fill={meta.hairColor}
-                />
-              )}
-              {/* Subtle frames for Alex */}
-              {avatarStyle === 'alex' ? (
-                <G opacity={0.55}>
-                  <Rect
-                    x={36}
-                    y={49}
-                    width={19}
-                    height={14}
-                    rx={5}
-                    fill="none"
-                    stroke="#0F172A"
-                    strokeWidth={2}
-                  />
-                  <Rect
-                    x={65}
-                    y={49}
-                    width={19}
-                    height={14}
-                    rx={5}
-                    fill="none"
-                    stroke="#0F172A"
-                    strokeWidth={2}
-                  />
-                  <Line
-                    x1={55}
-                    y1={56}
-                    x2={65}
-                    y2={56}
-                    stroke="#0F172A"
-                    strokeWidth={2}
-                  />
-                </G>
-              ) : null}
-            </G>
-          )}
-
-          {/* Cheek blush */}
-          {geometry.blushOpacity > 0 ? (
-            <G opacity={geometry.blushOpacity}>
-              <Ellipse cx={39} cy={67} rx={5.5} ry={3} fill="#FB7185" />
-              <Ellipse cx={81} cy={67} rx={5.5} ry={3} fill="#FB7185" />
-            </G>
-          ) : null}
-
-          {/* Eyes + Brows */}
-          {renderEye(
-            45,
-            56,
-            geometry.leftEye,
-            Boolean(meta.isBot),
-            meta.primaryColor,
-            geometry.leftBrowOffset,
-            geometry.browTilt
-          )}
-          {renderEye(
-            75,
-            56,
-            geometry.rightEye,
-            Boolean(meta.isBot),
-            meta.primaryColor,
-            geometry.rightBrowOffset,
-            -geometry.browTilt
-          )}
-
-          {/* Mouth */}
-          {renderMouth(
-            geometry.mouthShape,
-            Boolean(meta.isBot),
-            meta.primaryColor
-          )}
-
-          {/* Proud / Laughing sparkle */}
-          {geometry.sparkleVisible ? (
-            <Polygon
-              points="99,18 101,24 107,26 101,28 99,34 97,28 91,26 97,24"
-              fill={colors.warning}
-            />
-          ) : null}
-
-          {/* Thinking dots */}
-          {geometry.thoughtDotsVisible ? (
-            <G>
-              <Circle cx={94} cy={29} r={2.5} fill={colors.accent} />
-              <Circle cx={101} cy={23} r={3.2} fill={colors.accent} />
-              <Circle cx={108} cy={17} r={4} fill={colors.accent} />
-            </G>
-          ) : null}
-        </Svg>
+            ))}
+          </View>
+        ) : null}
+        {state === 'listening' ? (
+          <View style={[styles.liveDot, { backgroundColor: colors.danger }]} />
+        ) : null}
       </Animated.View>
 
       {showMeta ? (
-        isCompact ? (
+        size === 'compact' ? (
           <View style={styles.compactMetaRow}>
             <Text style={styles.nameText}>{meta.name}</Text>
             <View style={[styles.emotionPill, { backgroundColor: pillBg }]}>
               <Text style={[styles.emotionText, { color: pillColor }]}>
-                {EMOTION_LABELS_ES[emotion]}
+                {EMOTION_LABELS_ES[effectiveEmotion]}
               </Text>
             </View>
             <Text style={styles.compactStateText} numberOfLines={1}>
@@ -593,7 +221,7 @@ export function TutorAvatar({
               <Text style={styles.nameText}>{meta.name}</Text>
               <View style={[styles.emotionPill, { backgroundColor: pillBg }]}>
                 <Text style={[styles.emotionText, { color: pillColor }]}>
-                  {EMOTION_LABELS_ES[emotion]}
+                  {EMOTION_LABELS_ES[effectiveEmotion]}
                 </Text>
               </View>
             </View>
@@ -615,24 +243,57 @@ const createStyles = (colors: ThemeColors) =>
     wrapperCompact: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 10,
+      gap: 12,
       paddingHorizontal: 14,
-      paddingVertical: 5,
+      paddingVertical: 8,
       borderBottomColor: colors.border,
       borderBottomWidth: 1,
     },
     wrapperPreview: {
       alignItems: 'center',
       gap: 8,
-      paddingVertical: 10,
+      paddingVertical: 12,
       backgroundColor: colors.bg,
       borderColor: colors.border,
       borderWidth: 1,
-      borderRadius: 12,
+      borderRadius: 18,
     },
-    avatarBox: {
+    frameOuter: {
+      borderWidth: 2,
+      overflow: 'hidden',
+      backgroundColor: '#6B21A8',
+      position: 'relative',
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    portraitImg: {
+      width: '100%',
+      height: '100%',
+    },
+    wavePill: {
+      position: 'absolute',
+      bottom: 4,
+      flexDirection: 'row',
+      alignItems: 'flex-end',
+      gap: 2,
+      backgroundColor: 'rgba(16, 20, 21, 0.72)',
+      borderRadius: 999,
+      paddingHorizontal: 6,
+      paddingVertical: 3,
+    },
+    waveBar: {
+      width: 2.5,
+      borderRadius: 999,
+    },
+    liveDot: {
+      position: 'absolute',
+      top: 4,
+      right: 4,
+      width: 9,
+      height: 9,
+      borderRadius: 5,
+      borderWidth: 1.5,
+      borderColor: '#FFFFFF',
     },
     compactMetaRow: {
       flex: 1,
@@ -661,7 +322,7 @@ const createStyles = (colors: ThemeColors) =>
     },
     nameText: {
       color: colors.textPrimary,
-      fontSize: 13,
+      fontSize: 13.5,
       fontWeight: '800',
     },
     emotionPill: {
@@ -670,7 +331,7 @@ const createStyles = (colors: ThemeColors) =>
       paddingVertical: 2,
     },
     emotionText: {
-      fontSize: 10,
+      fontSize: 10.5,
       fontWeight: '800',
     },
     stateText: {

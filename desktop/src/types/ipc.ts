@@ -2,8 +2,11 @@ import type { DriveSyncStatus } from '../../../src/config/driveSyncStore';
 import type { EnvStatus } from '../../../src/config/envCore';
 import type { ProfileSettingsPatch } from '../../../src/db/repositories/profileRepo';
 import type { MonthlyUsageSummary } from '../../../src/db/repositories/usageRepo';
+import type { CustomRoleplayDraftInput } from '../../../src/domain/customRoleplay';
+import type { DailyPlan } from '../../../src/domain/dailyPlanEngine';
 import type { PlacementState } from '../../../src/domain/placementEngine';
 import type { ApplyTurnProgressResult } from '../../../src/domain/progressionEngine';
+import type { PronunciationExercise } from '../../../src/domain/pronunciationEngine';
 import type {
   ExplainAnswerResponse,
   PlacementSpeakingEvalResponse,
@@ -28,6 +31,7 @@ import type {
 } from '../../../src/db/repositories/storyProgressRepo';
 import type { RoleplayScenario } from '../../../src/domain/roleplayScenarios';
 import type {
+  ActionableSessionSummary,
   ApiKeyTier,
   BaseAccent,
   CEFRLevel,
@@ -36,6 +40,7 @@ import type {
   CurriculumStats,
   CurriculumUnit,
   MistakeRecord,
+  PronunciationPracticeRecord,
   UserProfile,
 } from '../../../src/domain/types';
 import type { BackupTableCounts } from '../../../src/services/backupService';
@@ -64,6 +69,7 @@ export interface DesktopBootstrapState {
   dbPath: string;
   kokoroStatus: DesktopKokoroStatus;
   driveSyncStatus: DriveSyncStatus;
+  dailyPlan: DailyPlan;
 }
 
 export interface DesktopSessionOpenResult {
@@ -227,9 +233,61 @@ export interface DesktopTutorApi {
   }): Promise<{
     summarized: boolean;
     summaryText: string | null;
+    actionable: ActionableSessionSummary | null;
     newSessionUid: string;
     bootstrap: DesktopBootstrapState;
   }>;
+  saveLocalSessionSummary(params: {
+    sessionUid: string;
+    unitId: string | null;
+    startedAtMs: number;
+  }): Promise<{
+    summarized: boolean;
+    summaryText: string | null;
+    actionable: ActionableSessionSummary | null;
+    newSessionUid: string;
+    bootstrap: DesktopBootstrapState;
+  }>;
+  toggleDailyPlanStep(params: {
+    dayKey: string;
+    stepId: string;
+  }): Promise<DesktopBootstrapState>;
+  listPronunciationData(): Promise<{
+    exercises: PronunciationExercise[];
+    recentLogs: PronunciationPracticeRecord[];
+  }>;
+  recordPronunciationPractice(params: {
+    mistakeId?: number | null;
+    unitId?: string | null;
+    targetText: string;
+    patternLabelEs: string;
+    passed: boolean;
+    usedAiEval: boolean;
+    feedbackEs?: string | null;
+  }): Promise<{
+    record: PronunciationPracticeRecord;
+    srsResolved: boolean;
+    bootstrap: DesktopBootstrapState;
+  }>;
+  evaluatePronunciationAudio(params: {
+    unitId?: string | null;
+    targetText: string;
+    text?: string;
+    audio?: {
+      base64: string;
+      mimeType: SupportedAudioMimeType;
+      durationMs: number;
+    };
+  }): Promise<{
+    data: ShadowingEvalResponse;
+    bootstrap: DesktopBootstrapState;
+  }>;
+  listCustomRoleplays(): Promise<RoleplayScenario[]>;
+  createCustomRoleplay(draft: CustomRoleplayDraftInput): Promise<{
+    scenario: RoleplayScenario;
+    bootstrap: DesktopBootstrapState;
+  }>;
+  deleteCustomRoleplay(scenarioId: string): Promise<DesktopBootstrapState>;
   synthesizeGeminiTts(params: {
     text: string;
     voiceName?: string;

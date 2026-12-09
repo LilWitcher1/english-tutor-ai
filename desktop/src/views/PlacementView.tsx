@@ -1,5 +1,6 @@
 import { Mic, Send, Square, Volume2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { LEARNING_GOAL_OPTIONS } from '../../../src/domain/learningGoals';
 import {
   createPlacementState,
   getNextWrittenQuestion,
@@ -10,7 +11,7 @@ import {
   submitWrittenAnswer,
   type PlacementState,
 } from '../../../src/domain/placementEngine';
-import type { CEFRLevel } from '../../../src/domain/types';
+import type { CEFRLevel, LearningGoal } from '../../../src/domain/types';
 import {
   DesktopAudioRecorder,
   formatRecordingDuration,
@@ -36,6 +37,10 @@ export function PlacementView({
   onSkipToRoadmap,
 }: PlacementViewProps) {
   const { profile } = bootstrap;
+  const [selectedGoal, setSelectedGoal] = useState<LearningGoal>(
+    profile.learning_goal
+  );
+  const [savingGoal, setSavingGoal] = useState(false);
   const [stage, setStage] = useState<'intro' | 'test' | 'evaluating' | 'result'>(
     'intro'
   );
@@ -193,19 +198,58 @@ export function PlacementView({
               <br />
               • Desbloquea exactamente tu unidad inicial sin repetir temas que ya dominas.
             </p>
+
+            <div className="stack-xs">
+              <strong className="small">
+                1. ¿Para qué quieres mejorar tu inglés principalmente?
+              </strong>
+              <div className="goal-grid">
+                {LEARNING_GOAL_OPTIONS.map((opt) => {
+                  const active = selectedGoal === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`goal-card ${active ? 'active' : ''}`}
+                      onClick={() => setSelectedGoal(opt.id)}
+                    >
+                      <strong className="small">{opt.labelEs}</strong>
+                      <span className="muted tiny">{opt.descriptionEs}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="row gap-sm">
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => setStage('test')}
+                disabled={savingGoal}
+                onClick={() => {
+                  setSavingGoal(true);
+                  void window.tutorApi
+                    .updateProfile({ learning_goal: selectedGoal })
+                    .catch(() => undefined)
+                    .finally(() => {
+                      setSavingGoal(false);
+                      setStage('test');
+                    });
+                }}
               >
-                Comenzar examen
+                {savingGoal ? 'Guardando...' : 'Comenzar examen'}
               </button>
               {onSkipToRoadmap ? (
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={onSkipToRoadmap}
+                  disabled={savingGoal}
+                  onClick={() => {
+                    void window.tutorApi
+                      .updateProfile({ learning_goal: selectedGoal })
+                      .catch(() => undefined);
+                    onSkipToRoadmap();
+                  }}
                 >
                   Ver temario antes
                 </button>

@@ -336,4 +336,51 @@ describe('Phase 6 — Expressive 2D Avatar, Tutor Emotions/Humor, Migration V5 &
 
     unsubscribe();
   });
+
+  it('injects active avatar miniature identity (Alex/Maya/Nova) into tutor prompts and TBLT roleplay mission', async () => {
+    const db = createDb();
+    await applyMigrations(db);
+    const curriculum = loadRealCurriculum();
+    await seedDatabase(db, curriculum);
+
+    const { buildDefaultRoleplayMission } = await import(
+      '../domain/acquisitionHelpers'
+    );
+
+    // Default avatar is Alex
+    const alexPacket = await buildContextPacketFromDb(db);
+    assert.equal(alexPacket.preferencias_tutor.avatar_style, 'alex');
+    assert.equal(alexPacket.preferencias_tutor.tutor_name, 'Alex');
+    const alexInstruction = buildTutorSystemInstruction(alexPacket);
+    assert.ok(alexInstruction.includes('Eres Alex,'));
+    assert.ok(alexInstruction.includes('miniatura que el alumno ve ahora mismo es "Alex"'));
+    assert.ok(alexInstruction.includes('Maya ni Nova'));
+
+    // Switching miniature to Maya updates packet + prompt identity cleanly
+    await updateProfileSettings(db, { avatar_style: 'maya' });
+    const mayaPacket = await buildContextPacketFromDb(db);
+    assert.equal(mayaPacket.preferencias_tutor.avatar_style, 'maya');
+    assert.equal(mayaPacket.preferencias_tutor.tutor_name, 'Maya');
+    const mayaInstruction = buildTutorSystemInstruction(mayaPacket);
+    assert.ok(mayaInstruction.includes('Eres Maya,'));
+    assert.ok(mayaInstruction.includes('miniatura que el alumno ve ahora mismo es "Maya"'));
+    assert.ok(mayaInstruction.includes('Alex ni Nova'));
+
+    // Challenge-mode TBLT mission also keeps the active avatar name (Nova)
+    await updateProfileSettings(db, { avatar_style: 'nova' });
+    const challengeUnit = {
+      ...curriculum.units[0],
+      mastery_score: 85,
+      status: 'in_progress' as const,
+      completed_at: null,
+    };
+    const novaPacket = await buildContextPacketFromDb(db, {
+      overrideUnit: challengeUnit,
+      roleplayTurnNumber: 1,
+    });
+    const novaInstruction = buildTutorSystemInstruction(novaPacket);
+    assert.ok(novaInstruction.includes('MANTENIENDO tu nombre visible "Nova"'));
+    const defaultMission = buildDefaultRoleplayMission(challengeUnit, 'maya');
+    assert.ok(defaultMission.tutor_persona.startsWith('Maya · '));
+  });
 });

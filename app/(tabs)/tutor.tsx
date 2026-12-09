@@ -24,6 +24,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform } from '../../src/components/AudioWaveform';
 import { ChunksGoalBar } from '../../src/components/ChunksGoalBar';
+import { DailyPlanCard } from '../../src/components/DailyPlanCard';
 import { ExplainAnswerPanel } from '../../src/components/ExplainAnswerPanel';
 import { FeedbackCard } from '../../src/components/FeedbackCard';
 import {
@@ -31,6 +32,8 @@ import {
   InteractiveUserText,
 } from '../../src/components/InteractiveBubbleText';
 import { MissionCard } from '../../src/components/MissionCard';
+import { SessionSummaryModal } from '../../src/components/SessionSummaryModal';
+import { TurnSubtitlesBar } from '../../src/components/TurnSubtitlesBar';
 import { TutorAvatar } from '../../src/components/TutorAvatar';
 import { useDb } from '../../src/db/DbProvider';
 import {
@@ -42,13 +45,23 @@ import {
   parseHistoryChunks,
   parseHistoryCorrections,
 } from '../../src/db/repositories/chatHistoryRepo';
-import { getUnitById } from '../../src/db/repositories/curriculumRepo';
-import { getMistakeById } from '../../src/db/repositories/mistakeRepo';
+import { getAllUnits, getUnitById } from '../../src/db/repositories/curriculumRepo';
+import { listCustomRoleplays } from '../../src/db/repositories/customRoleplayRepo';
+import {
+  formatLocalDayKey,
+  getCompletedDailySteps,
+  toggleDailyStepCompleted,
+} from '../../src/db/repositories/dailyPlanRepo';
+import { getMistakeById, getPendingMistakes } from '../../src/db/repositories/mistakeRepo';
 import { updateProfileSettings } from '../../src/db/repositories/profileRepo';
+import { listTodayPronunciationAttempts } from '../../src/db/repositories/pronunciationRepo';
+import { listSavedRoleplaySessions } from '../../src/db/repositories/roleplaySessionRepo';
 import {
   appendActiveTurn,
+  getLatestSessionSummary,
   getRecentActiveTurns,
 } from '../../src/db/repositories/sessionRepo';
+import { listStoryProgress } from '../../src/db/repositories/storyProgressRepo';
 import {
   buildDefaultRoleplayMission,
   mergeUsedChunks,
@@ -58,6 +71,11 @@ import {
   ROLEPLAY_MAX_TURNS,
 } from '../../src/domain/acquisitionHelpers';
 import { resolveAvatarState } from '../../src/domain/avatarConfig';
+import {
+  buildDailyPlan,
+  type DailyPlan,
+  type DailyPlanStep,
+} from '../../src/domain/dailyPlanEngine';
 import type {
   VocabHighlightItem,
   WordCorrectionItem,
@@ -73,6 +91,7 @@ import type {
   TutorCorrection,
 } from '../../src/domain/tutorSchemas';
 import type {
+  ActionableSessionSummary,
   ChatHistoryDaySummary,
   ChatHistoryEntry,
   CurriculumUnit,
@@ -90,7 +109,10 @@ import {
   buildContextPacketFromDb,
   MAX_HISTORY_TURNS,
 } from '../../src/services/promptBuilder';
-import { finalizeSessionIfNeeded } from '../../src/services/sessionLifecycle';
+import {
+  finalizeSessionIfNeeded,
+  finalizeSessionLocallyFallback,
+} from '../../src/services/sessionLifecycle';
 import { maybeAutoPushToDrive } from '../../src/services/driveSyncService';
 import { processTurnMistakes } from '../../src/services/srsService';
 import {
@@ -226,6 +248,12 @@ export default function TutorScreen() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [voiceBadge, setVoiceBadge] = useState<string>('Voz local');
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
+  const [dailyPlan, setDailyPlan] = useState<DailyPlan | null>(null);
+  const [summaryModalVisible, setSummaryModalVisible] = useState(false);
+  const [actionableSummary, setActionableSummary] =
+    useState<ActionableSessionSummary | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const holdPressedRef = useRef(false);
   const [tutorEmotion, setTutorEmotion] = useState<TutorEmotion>('happy');
   const [isTutorSpeaking, setIsTutorSpeaking] = useState<boolean>(() =>
     isTtsSpeaking()
@@ -485,6 +513,22 @@ export default function TutorScreen() {
     [buildTtsOptions, db, refresh]
   );
 
+  const speakQuickPhrase = useCallback(
+    (phrase: string) => {
+      const clean = phrase.trim();
+      if (!clean) return;
+      setLoadingTtsId(null);
+      setPlayingTtsId(null);
+      void speakTutorText(clean, {
+        rate: speechRate,
+        language: baseAccent,
+        engine: 'local_speech',
+        localVoiceId,
+      });
+    },
+    [baseAccent, localVoiceId, speechRate]
+  );
+
   const playUserClip = useCallback(
     async (msg: ChatTurnItem) => {
       if (!msg.userAudio) return;
@@ -587,18 +631,100 @@ export default function TutorScreen() {
     .reverse()
     .find((m) => m.role === 'tutor');
 
+  const lastUserMessage = [...messages]
+    .reverse()
+    .find((m) => m.role === 'user' && !m.textEn.startsWith('🎤 '));
+
   const userTurnsCount = messages.filter((m) => m.role === 'user').length;
+
+  const refreshDailyPlan = useCallback(async () => {
+    if (!db || !profile) return;
+    try {
+      const dayKey = formatLocalDayKey();
+      const [
+        units,
+        pendingMistakes,
+        latestSummary,
+        manualCompletedStepIds,
+        pronLogs,
+        todayHistory,
+        roleplaySessions,
+        customRoleplays,
+        storyProgress,
+      ] = await Promise.all([
+        getAllUnits(db),
+        getPendingMistakes(db, 30),
+        getLatestSessionSummary(db),
+        getCompletedDailySteps(db, dayKey),
+        listTodayPronunciationAttempts(db, dayKey),
+        getTodayChatHistory(db),
+        listSavedRoleplaySessions(db),
+        listCustomRoleplays(db),
+        listStoryProgress(db),
+      ]);
+      const plan = buildDailyPlan({
+        dayKey,
+        profile,
+        currentUnit,
+        units,
+        pendingMistakes,
+        latestSummary,
+        todayUserTurnsCount: todayHistory.filter((h) => h.role === 'user').length,
+        todayPronunciationCount: pronLogs.length,
+        roleplaySessions,
+        storyProgress,
+        customRoleplays,
+        manualCompletedStepIds,
+        recentPronunciationLogs: pronLogs,
+      });
+      setDailyPlan(plan);
+    } catch {
+      // Non-fatal local computation
+    }
+  }, [currentUnit, db, profile]);
+
+  useEffect(() => {
+    void refreshDailyPlan();
+  }, [refreshDailyPlan, messages.length]);
+
+  const toggleSubtitles = useCallback(async () => {
+    if (!db || !profile) return;
+    await updateProfileSettings(db, {
+      subtitles_enabled: !(profile.subtitles_enabled ?? true),
+    });
+    await refresh();
+  }, [db, profile, refresh]);
+
+  const handleToggleDailyStep = useCallback(
+    async (stepId: string) => {
+      if (!db) return;
+      await toggleDailyStepCompleted(db, formatLocalDayKey(), stepId);
+      await refreshDailyPlan();
+    },
+    [db, refreshDailyPlan]
+  );
 
   const finalizeCurrentSession = useCallback(
     async (options: { rotateSession: boolean; silent?: boolean }) => {
       const activeDb = dbRef.current;
       const activeProfile = profileRef.current;
-      if (
-        summarizingRef.current ||
-        !activeDb ||
-        !activeProfile ||
-        !envStatus.configured
-      ) {
+      if (summarizingRef.current || !activeDb || !activeProfile) {
+        return;
+      }
+      if (options.silent && !envStatus.configured) {
+        return;
+      }
+
+      if (!options.silent) {
+        setSummaryModalVisible(true);
+        setSummaryError(null);
+        setActionableSummary(null);
+      }
+
+      if (!envStatus.configured) {
+        setSummaryError(
+          'Falta configurar una clave API de Gemini. Puedes guardar un resumen local sin IA mientras tanto.'
+        );
         return;
       }
 
@@ -617,27 +743,35 @@ export default function TutorScreen() {
           sessionUid: sessionUidRef.current,
           unit: activeUnitRef.current,
           cefrLevel: activeProfile.cefr_level,
+          learningGoal: activeProfile.learning_goal,
           startedAtMs: sessionStartedAtRef.current,
         });
 
-        if (outcome.summarized && options.rotateSession) {
-          setSessionUid(makeUid('sess'));
-          sessionStartedAtRef.current = Date.now();
+        if (outcome.summarized) {
+          if (!options.silent) {
+            setActionableSummary(outcome.actionable ?? null);
+          }
+          if (options.rotateSession) {
+            setSessionUid(makeUid('sess'));
+            sessionStartedAtRef.current = Date.now();
+          }
           if (!options.silent) {
             setStatusBanner(
-              'Resumen guardado en session_summaries. Tu conversación completa sigue guardada en Historial por días.'
+              'Resumen guardado. Tu conversación completa sigue disponible en Historial por días.'
             );
           }
           void maybeAutoPushToDrive(activeDb, { deviceName: 'android' });
           await refresh();
+          await refreshDailyPlan();
         } else if (!options.silent) {
+          setSummaryModalVisible(false);
           setStatusBanner(
             'La sesión necesita al menos 2 turnos antes de resumirse.'
           );
         }
       } catch (err) {
         if (!options.silent) {
-          setErrorBanner(
+          setSummaryError(
             err instanceof Error
               ? err.message
               : 'No se pudo generar el resumen de sesión.'
@@ -650,8 +784,47 @@ export default function TutorScreen() {
         }
       }
     },
-    [envStatus.configured, refresh]
+    [envStatus.configured, refresh, refreshDailyPlan]
   );
+
+  const handleSaveLocalSummaryFallback = useCallback(async () => {
+    const activeDb = dbRef.current;
+    const activeProfile = profileRef.current;
+    if (!activeDb || !activeProfile || summarizingRef.current) return;
+    summarizingRef.current = true;
+    setActiveAction('summarize');
+    try {
+      const outcome = await finalizeSessionLocallyFallback(activeDb, {
+        sessionUid: sessionUidRef.current,
+        unit: activeUnitRef.current,
+        cefrLevel: activeProfile.cefr_level,
+        startedAtMs: sessionStartedAtRef.current,
+      });
+      if (outcome.summarized) {
+        setActionableSummary(outcome.actionable ?? null);
+        setSummaryError(null);
+        setSessionUid(makeUid('sess'));
+        sessionStartedAtRef.current = Date.now();
+        setStatusBanner('Resumen local guardado sin usar Gemini.');
+        await refresh();
+        await refreshDailyPlan();
+      } else {
+        setSummaryModalVisible(false);
+        setStatusBanner(
+          'La sesión necesita al menos 2 turnos reales antes de resumirse.'
+        );
+      }
+    } catch (err) {
+      setSummaryError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo guardar el resumen local.'
+      );
+    } finally {
+      summarizingRef.current = false;
+      setActiveAction((prev) => (prev === 'summarize' ? null : prev));
+    }
+  }, [refresh, refreshDailyPlan]);
 
   const startNormalOrReviewSession = useCallback(
     async (targetUnitOverride?: CurriculumUnit | null) => {
@@ -677,7 +850,7 @@ export default function TutorScreen() {
       setReviewTurn(1);
       setRoleplayMission(
         !isReview && targetUnit.mastery_score >= 75
-          ? buildDefaultRoleplayMission(targetUnit)
+          ? buildDefaultRoleplayMission(targetUnit, profile?.avatar_style)
           : null
       );
       setRoleplayTurn(1);
@@ -1228,11 +1401,12 @@ export default function TutorScreen() {
         }
       }
 
+      const isPause = Boolean(res.data.is_coaching_pause);
       // Update Roleplay mission card / turn counter
       if (res.data.roleplay_mission) {
         setRoleplayMission(res.data.roleplay_mission);
       }
-      if (isChallengeActive) {
+      if (isChallengeActive && !isPause) {
         setRoleplayTurn((t) => Math.min(ROLEPLAY_MAX_TURNS, t + 1));
       }
 
@@ -1279,7 +1453,7 @@ export default function TutorScreen() {
         }
       }
 
-      if (effectiveMode === 'unit_review') {
+      if (effectiveMode === 'unit_review' && !isPause) {
         setReviewTurn((t) => Math.min(REVIEW_MAX_TURNS, t + 1));
       }
 
@@ -1295,8 +1469,8 @@ export default function TutorScreen() {
         role: 'tutor',
         textEn: res.data.tutor_reply_en,
         textEsHint: res.data.tutor_reply_es_hint,
-        revealedText: !audioFirst,
-        revealedTranslation: false,
+        revealedText: !audioFirst || isPause,
+        revealedTranslation: isPause,
         corrections: res.data.corrections,
         vocabHighlights: res.data.vocab_highlights,
         pronunciationTip: res.data.pronunciation_tip,
@@ -1331,7 +1505,8 @@ export default function TutorScreen() {
       } else if (progressOutcome.challengeUnlocked && !isChallengeActive) {
         setRoleplayTurn(1);
         setRoleplayMission(
-          res.data.roleplay_mission ?? buildDefaultRoleplayMission(activeUnit)
+          res.data.roleplay_mission ??
+            buildDefaultRoleplayMission(activeUnit, profile.avatar_style)
         );
         bannerParts.push(
           '🎯 ¡75/100 alcanzado! Activado Roleplay final (6–8 turnos, >= 80/100 para avanzar).'
@@ -1433,7 +1608,10 @@ export default function TutorScreen() {
     [handleEvaluateShadowing, recTarget]
   );
 
-  const handleStartRecording = async (target: 'chat' | 'shadowing') => {
+  const handleStartRecording = async (
+    target: 'chat' | 'shadowing',
+    fromHold = false
+  ) => {
     if (busy || recTarget !== null || isRequestingPermissionRef.current) return;
     setErrorBanner(null);
     setRecStatus({ durationMs: 0, level: 0 });
@@ -1442,11 +1620,18 @@ export default function TutorScreen() {
       await recorderRef.current.startRecording({
         onStatus: setRecStatus,
         onMaxDurationReached: () => {
+          holdPressedRef.current = false;
           void handleStopAndSubmitRecording(target);
         },
       });
+      if (fromHold && !holdPressedRef.current) {
+        await recorderRef.current.cancelRecording();
+        setRecTarget(null);
+        return;
+      }
       setRecTarget(target);
     } catch (err) {
+      holdPressedRef.current = false;
       setRecTarget(null);
       setErrorBanner(
         err instanceof Error
@@ -1459,6 +1644,7 @@ export default function TutorScreen() {
   };
 
   const handleCancelRecording = async () => {
+    holdPressedRef.current = false;
     await recorderRef.current.cancelRecording();
     setRecTarget(null);
   };
@@ -1632,6 +1818,65 @@ export default function TutorScreen() {
     }
   };
 
+  const handleStartDailyStep = (step: DailyPlanStep) => {
+    const nonce = String(Date.now());
+    switch (step.type) {
+      case 'pronunciation':
+        router.push({
+          pathname: '/(tabs)/mistakes',
+          params: { initialMode: 'pronunciation', nonce },
+        });
+        return;
+      case 'mistake_drill':
+        if (step.targetParams.mistakeId) {
+          void launchMistakeDrill(step.targetParams.mistakeId);
+        } else {
+          router.push('/(tabs)/mistakes');
+        }
+        return;
+      case 'shadowing':
+        void handleStartShadowing();
+        return;
+      case 'roleplay':
+        router.push({
+          pathname: '/(tabs)/roleplays',
+          params: step.targetParams.scenarioId
+            ? { scenarioId: step.targetParams.scenarioId, nonce }
+            : undefined,
+        });
+        return;
+      case 'story':
+        router.push({
+          pathname: '/(tabs)/stories',
+          params: step.targetParams.storyId
+            ? { storyId: step.targetParams.storyId, nonce }
+            : undefined,
+        });
+        return;
+      case 'unit_review':
+        if (db && step.targetParams.unitId) {
+          void getUnitById(db, step.targetParams.unitId).then((u) => {
+            if (u) {
+              setActiveDrillMistake(null);
+              setReviewUnit(u);
+              void startNormalOrReviewSession(u);
+            }
+          });
+        }
+        return;
+      case 'tutor_conversation':
+      default:
+        setShadowingOpen(false);
+        setActiveDrillMistake(null);
+        setReviewUnit(null);
+        if (messages.length === 0) {
+          void startNormalOrReviewSession(currentUnit);
+        } else {
+          scrollRef.current?.scrollToEnd({ animated: true });
+        }
+    }
+  };
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <KeyboardAvoidingView
@@ -1707,6 +1952,25 @@ export default function TutorScreen() {
                   color={colors.textButtonNeutral}
                 />
               )}
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.subtChipBtn,
+                (profile?.subtitles_enabled ?? true) && styles.subtChipBtnActive,
+              ]}
+              onPress={() => void toggleSubtitles()}
+              accessibilityLabel="Activar o desactivar subtítulos"
+            >
+              <Text
+                style={[
+                  styles.subtChipText,
+                  (profile?.subtitles_enabled ?? true) &&
+                    styles.subtChipTextActive,
+                ]}
+              >
+                Subt. {(profile?.subtitles_enabled ?? true) ? 'ON' : 'OFF'}
+              </Text>
             </Pressable>
 
             <Pressable
@@ -1807,7 +2071,10 @@ export default function TutorScreen() {
         {/* TBLT Roleplay Mission Card */}
         {isChallengeActive && activeUnit ? (
           <MissionCard
-            mission={roleplayMission ?? buildDefaultRoleplayMission(activeUnit)}
+            mission={
+              roleplayMission ??
+              buildDefaultRoleplayMission(activeUnit, profile?.avatar_style)
+            }
             currentTurn={roleplayTurn}
             maxTurns={ROLEPLAY_MAX_TURNS}
           />
@@ -1846,6 +2113,14 @@ export default function TutorScreen() {
                 </Text>
               </Pressable>
             </View>
+          ) : null}
+
+          {dailyPlan && !activeDrillMistake ? (
+            <DailyPlanCard
+              plan={dailyPlan}
+              onStartStep={handleStartDailyStep}
+              onToggleStep={(stepId) => void handleToggleDailyStep(stepId)}
+            />
           ) : null}
 
           {shadowingOpen ? (
@@ -2081,6 +2356,7 @@ export default function TutorScreen() {
                       translationEs: c.meaning_es,
                       noteEs: c.example_en,
                     }))}
+                    onSpeakPhrase={speakQuickPhrase}
                   />
                 ) : (
                   <InteractiveUserText
@@ -2385,12 +2661,29 @@ export default function TutorScreen() {
               }
             >
               <Text style={styles.modeToggleText}>
-                {captureMode === 'tap' ? 'Modo: Tocar' : 'Modo: Mantener'}
+                {captureMode === 'tap' ? 'Modo: Toque' : 'Modo: Mantener'}
               </Text>
             </Pressable>
           </View>
 
-          {recTarget === 'chat' ? (
+          <TurnSubtitlesBar
+            enabled={profile?.subtitles_enabled ?? true}
+            speakerLabel={profile?.avatar_style === 'maya' ? 'Maya' : 'Alex'}
+            tutorLabel={profile?.avatar_style === 'maya' ? 'Maya' : 'Alex'}
+            lastUserText={lastUserMessage?.textEn ?? null}
+            lastBotText={lastTutorMessage?.textEn ?? null}
+            lastBotTranslationEs={lastTutorMessage?.textEsHint ?? null}
+            isRecording={recTarget === 'chat'}
+            isTranscribing={activeAction === 'send'}
+            isBotSpeaking={isTutorSpeaking}
+            onToggleEnabled={() => void toggleSubtitles()}
+          />
+
+          <Text style={styles.pttPrivacyHint}>
+            Micro inactivo salvo al pulsar; tu audio se envía solo a Gemini al soltar.
+          </Text>
+
+          {recTarget === 'chat' && captureMode === 'tap' ? (
             <View style={styles.recordingFooter}>
               <View style={styles.recordingStatusRow}>
                 <Animated.View
@@ -2405,11 +2698,7 @@ export default function TutorScreen() {
                   <AudioWaveform
                     level={recStatus.level}
                     durationMs={recStatus.durationMs}
-                    label={
-                      captureMode === 'hold'
-                        ? 'Suelta para enviar'
-                        : 'Grabando respuesta'
-                    }
+                    label="Grabando respuesta"
                   />
                 </View>
               </View>
@@ -2430,68 +2719,109 @@ export default function TutorScreen() {
               </View>
             </View>
           ) : (
-            <View style={styles.inputRow}>
-              {captureMode === 'hold' ? (
+            <>
+              {recTarget === 'chat' && captureMode === 'hold' ? (
+                <View style={styles.recordingFooter}>
+                  <View style={styles.recordingStatusRow}>
+                    <Animated.View
+                      style={[
+                        styles.recordingMicBadge,
+                        { transform: [{ scale: micPulseAnim }] },
+                      ]}
+                    >
+                      <Ionicons name="mic" size={16} color={colors.onAccent} />
+                    </Animated.View>
+                    <View style={styles.flex}>
+                      <AudioWaveform
+                        level={recStatus.level}
+                        durationMs={recStatus.durationMs}
+                        label="Grabando · suelta para enviar a Gemini"
+                      />
+                    </View>
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={styles.inputRow}>
+                {captureMode === 'hold' ? (
+                  <Pressable
+                    style={[
+                      styles.manualMicBtn,
+                      styles.manualMicBtnWide,
+                      recTarget === 'chat' && styles.holdBtnRecording,
+                      busy && recTarget !== 'chat' && styles.sendBtnDisabled,
+                    ]}
+                    disabled={(busy && recTarget !== 'chat') || recTarget === 'shadowing'}
+                    onPressIn={() => {
+                      if (busy || recTarget !== null) return;
+                      holdPressedRef.current = true;
+                      void handleStartRecording('chat', true);
+                    }}
+                    onPressOut={() => {
+                      holdPressedRef.current = false;
+                      if (recorderRef.current.isRecording) {
+                        void handleStopAndSubmitRecording('chat');
+                      }
+                    }}
+                  >
+                    <Ionicons name="mic" size={20} color={colors.onAccent} />
+                    <Text style={styles.holdMicLabel}>
+                      {recTarget === 'chat' ? 'Suelta' : 'Mantén'}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    style={[styles.manualMicBtn, busy && styles.sendBtnDisabled]}
+                    disabled={busy || recTarget !== null}
+                    onPress={() => void handleStartRecording('chat', false)}
+                  >
+                    <Ionicons name="mic" size={22} color={colors.onAccent} />
+                  </Pressable>
+                )}
+
+                {recTarget === 'chat' && captureMode === 'hold' ? (
+                  <Pressable
+                    style={styles.cancelRecBtn}
+                    onPress={() => void handleCancelRecording()}
+                  >
+                    <Text style={styles.cancelRecText}>Cancelar</Text>
+                  </Pressable>
+                ) : null}
+
+                <TextInput
+                  style={styles.textInput}
+                  value={inputText}
+                  onChangeText={setInputText}
+                  placeholder="O escribe en inglés..."
+                  placeholderTextColor={colors.textMuted}
+                  editable={!busy && recTarget === null}
+                  onSubmitEditing={() => void handleSendTurn()}
+                />
+
                 <Pressable
                   style={[
-                    styles.manualMicBtn,
-                    styles.manualMicBtnWide,
-                    busy && styles.sendBtnDisabled,
+                    styles.sendBtn,
+                    !inputText.trim() || busy || recTarget !== null
+                      ? styles.sendBtnIdle
+                      : styles.sendBtnActive,
                   ]}
-                  disabled={busy || recTarget !== null}
-                  onPressIn={() => void handleStartRecording('chat')}
-                  onPressOut={() => {
-                    if (recorderRef.current.isRecording) {
-                      void handleStopAndSubmitRecording('chat');
-                    }
-                  }}
+                  disabled={!inputText.trim() || busy || recTarget !== null}
+                  onPress={() => void handleSendTurn()}
                 >
-                  <Ionicons name="mic" size={20} color={colors.onAccent} />
-                  <Text style={styles.holdMicLabel}>Mantén</Text>
+                  {busy ? (
+                    <ActivityIndicator size="small" color={colors.onAccent} />
+                  ) : (
+                    <Ionicons
+                      name="send"
+                      size={17}
+                      color={
+                        inputText.trim() ? colors.onAccent : colors.textMuted
+                      }
+                    />
+                  )}
                 </Pressable>
-              ) : (
-                <Pressable
-                  style={[styles.manualMicBtn, busy && styles.sendBtnDisabled]}
-                  disabled={busy || recTarget !== null}
-                  onPress={() => void handleStartRecording('chat')}
-                >
-                  <Ionicons name="mic" size={22} color={colors.onAccent} />
-                </Pressable>
-              )}
-
-              <TextInput
-                style={styles.textInput}
-                value={inputText}
-                onChangeText={setInputText}
-                placeholder="O escribe en inglés..."
-                placeholderTextColor={colors.textMuted}
-                editable={!busy}
-                onSubmitEditing={() => void handleSendTurn()}
-              />
-
-              <Pressable
-                style={[
-                  styles.sendBtn,
-                  !inputText.trim() || busy
-                    ? styles.sendBtnIdle
-                    : styles.sendBtnActive,
-                ]}
-                disabled={!inputText.trim() || busy}
-                onPress={() => void handleSendTurn()}
-              >
-                {busy ? (
-                  <ActivityIndicator size="small" color={colors.onAccent} />
-                ) : (
-                  <Ionicons
-                    name="send"
-                    size={17}
-                    color={
-                      inputText.trim() ? colors.onAccent : colors.textMuted
-                    }
-                  />
-                )}
-              </Pressable>
-            </View>
+              </View>
+            </>
           )}
         </View>
       </KeyboardAvoidingView>
@@ -2590,7 +2920,9 @@ export default function TutorScreen() {
                     size={18}
                     color={colors.warning}
                   />
-                  <Text style={styles.sheetActionText}>Resumir sesión</Text>
+                  <Text style={styles.sheetActionText}>
+                    Finalizar sesión y ver resumen
+                  </Text>
                 </Pressable>
               ) : null}
 
@@ -2705,7 +3037,14 @@ export default function TutorScreen() {
                         {entry.unit_id ?? 'General'} ·{' '}
                         {entry.created_at.slice(11, 16)}
                       </Text>
-                      <Text style={styles.bubbleText}>{entry.text_en}</Text>
+                      {entry.role === 'tutor' ? (
+                        <InteractiveBotText
+                          text={entry.text_en}
+                          onSpeakPhrase={speakQuickPhrase}
+                        />
+                      ) : (
+                        <Text style={styles.bubbleText}>{entry.text_en}</Text>
+                      )}
 
                       {entry.role === 'tutor' &&
                       showTranslation &&
@@ -2793,6 +3132,22 @@ export default function TutorScreen() {
           </ScrollView>
         </SafeAreaView>
       </Modal>
+
+      <SessionSummaryModal
+        visible={summaryModalVisible}
+        summary={actionableSummary}
+        errorMessage={summaryError}
+        busy={activeAction === 'summarize'}
+        onRetryGemini={() =>
+          void finalizeCurrentSession({ rotateSession: true, silent: false })
+        }
+        onSaveLocalFallback={() => void handleSaveLocalSummaryFallback()}
+        onClose={() => {
+          if (activeAction !== 'summarize') {
+            setSummaryModalVisible(false);
+          }
+        }}
+      />
     </SafeAreaView>
   );
 }
@@ -3532,5 +3887,33 @@ const createStyles = (colors: ThemeColors) =>
     fontSize: 11,
     fontWeight: '700',
     marginBottom: 4,
+  },
+  subtChipBtn: {
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderButton,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  subtChipBtnActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  subtChipText: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  subtChipTextActive: {
+    color: colors.accentText,
+  },
+  pttPrivacyHint: {
+    color: colors.textMuted,
+    fontSize: 10,
+    marginBottom: 4,
+  },
+  holdBtnRecording: {
+    backgroundColor: colors.danger,
   },
 });

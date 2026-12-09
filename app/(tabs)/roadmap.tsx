@@ -76,6 +76,33 @@ export default function RoadmapScreen() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.header}>
+        <Pressable
+          onPress={() => router.replace('/(tabs)/home')}
+          style={{
+            alignSelf: 'flex-start',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: 12,
+            paddingVertical: 5,
+            borderRadius: 999,
+            backgroundColor: colors.surface2,
+            borderWidth: 1,
+            borderColor: colors.border,
+            marginBottom: 8,
+          }}
+        >
+          <Ionicons name="arrow-back" size={14} color={colors.textPrimary} />
+          <Text
+            style={{
+              color: colors.textPrimary,
+              fontSize: 12,
+              fontWeight: '700',
+            }}
+          >
+            Inicio
+          </Text>
+        </Pressable>
         <View style={styles.headerTop}>
           <View style={styles.headerTitleCol}>
             <Text style={styles.title}>Mapa de Progreso A0 → C2</Text>

@@ -18,14 +18,17 @@ export function RoleplayCharacterIcon({
   const isSurprised = mood === 'surprised';
   const isThinking = mood === 'thinking';
 
+  const gradId = `rpBg-${character.name.replace(/\W+/g, '')}`;
+
   return (
     <div
       className="rp-avatar-wrap"
       style={{
         width: size,
         height: size,
+        borderRadius: Math.round(size * 0.34),
         backgroundColor: avatar.bgColor,
-        borderColor: `${avatar.accentColor}55`,
+        borderColor: `${avatar.accentColor}66`,
       }}
       title={`${character.name} · ${character.roleTitleEs}`}
     >
@@ -36,8 +39,21 @@ export function RoleplayCharacterIcon({
         fill="none"
         aria-label={character.name}
       >
-        {/* Subtle top rim highlight */}
-        <circle cx="32" cy="32" r="30" fill={avatar.bgColor} />
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor={avatar.bgColor} stopOpacity="1" />
+            <stop offset="100%" stopColor={avatar.accentColor} stopOpacity="0.34" />
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="18" fill={avatar.bgColor} />
+        <rect x="2" y="2" width="60" height="60" rx="18" fill={`url(#${gradId})`} />
+        <path
+          d="M14 14C20 8 44 8 50 14"
+          stroke="#FFFFFF"
+          strokeWidth="1.6"
+          strokeOpacity="0.26"
+          strokeLinecap="round"
+        />
 
         {/* Back hair for long/bun/bob styles */}
         {avatar.hairStyle === 'bob' ? (
@@ -135,8 +151,10 @@ export function RoleplayCharacterIcon({
         ) : null}
 
         {/* Eyes */}
-        <circle cx="26.5" cy="29" r="2" fill="#0F172A" />
-        <circle cx="37.5" cy="29" r="2" fill="#0F172A" />
+        <circle cx="26.5" cy="29" r="2.3" fill="#0F172A" />
+        <circle cx="25.7" cy="28.2" r="0.8" fill="#FFFFFF" />
+        <circle cx="37.5" cy="29" r="2.3" fill="#0F172A" />
+        <circle cx="36.7" cy="28.2" r="0.8" fill="#FFFFFF" />
 
         {/* Glasses */}
         {avatar.accessory === 'glasses' ? (

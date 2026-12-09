@@ -156,6 +156,223 @@ export function buildBotTextSegments(
   return segments;
 }
 
+export type PlainSpeakablePart =
+  | {
+      kind: 'separator';
+      text: string;
+    }
+  | {
+      kind: 'chunk';
+      text: string;
+      speakText: string;
+      isMultiWord: boolean;
+    };
+
+const NATURAL_THREE_WORD_PHRASES = new Set([
+  'by the way',
+  'in front of',
+  'as soon as',
+  'out of nowhere',
+  'at the moment',
+  'a lot of',
+  'first of all',
+  'on my way',
+  'on the way',
+  'at the end',
+  'in the end',
+  'in a hurry',
+  'for a while',
+  'a couple of',
+  'a bit of',
+  'on your own',
+]);
+
+const NATURAL_TWO_WORD_PHRASES = new Set([
+  // Phrasal verbs (base + common inflections)
+  'pick up', 'picks up', 'picked up', 'picking up',
+  'wake up', 'wakes up', 'woke up', 'waking up',
+  'give up', 'gives up', 'gave up', 'giving up',
+  'look for', 'looks for', 'looked for', 'looking for',
+  'look at', 'looks at', 'looked at', 'looking at',
+  'look after', 'looks after', 'looked after', 'looking after',
+  'look out', 'looks out', 'looked out', 'looking out',
+  'find out', 'finds out', 'found out', 'finding out',
+  'figure out', 'figures out', 'figured out', 'figuring out',
+  'turn on', 'turns on', 'turned on', 'turning on',
+  'turn off', 'turns off', 'turned off', 'turning off',
+  'turn up', 'turns up', 'turned up', 'turning up',
+  'turn down', 'turns down', 'turned down', 'turning down',
+  'turn around', 'turns around', 'turned around', 'turning around',
+  'hang out', 'hangs out', 'hung out', 'hanging out',
+  'check in', 'checks in', 'checked in', 'checking in',
+  'check out', 'checks out', 'checked out', 'checking out',
+  'get up', 'gets up', 'got up', 'getting up',
+  'get on', 'gets on', 'got on', 'getting on',
+  'get off', 'gets off', 'got off', 'getting off',
+  'get out', 'gets out', 'got out', 'getting out',
+  'get back', 'gets back', 'got back', 'getting back',
+  'get in', 'gets in', 'got in', 'getting in',
+  'get over', 'gets over', 'got over', 'getting over',
+  'get ready', 'gets ready', 'got ready', 'getting ready',
+  'go out', 'goes out', 'went out', 'going out',
+  'go back', 'goes back', 'went back', 'going back',
+  'go on', 'goes on', 'went on', 'going on',
+  'go through', 'goes through', 'went through', 'going through',
+  'go ahead', 'goes ahead', 'went ahead', 'going ahead',
+  'come back', 'comes back', 'came back', 'coming back',
+  'come in', 'comes in', 'came in', 'coming in',
+  'come over', 'comes over', 'came over', 'coming over',
+  'come on', 'comes on', 'came on', 'coming on',
+  'come up', 'comes up', 'came up', 'coming up',
+  'sit down', 'sits down', 'sat down', 'sitting down',
+  'stand up', 'stands up', 'stood up', 'standing up',
+  'calm down', 'calms down', 'calmed down',
+  'slow down', 'slows down', 'slowed down',
+  'hold on', 'holds on', 'held on',
+  'carry on', 'carries on', 'carried on',
+  'put on', 'puts on', 'putting on',
+  'put off', 'puts off', 'putting off',
+  'put away', 'puts away', 'putting away',
+  'put down', 'puts down', 'putting down',
+  'take off', 'takes off', 'took off', 'taking off',
+  'take out', 'takes out', 'took out', 'taking out',
+  'take care', 'takes care', 'took care', 'taking care',
+  'take over', 'takes over', 'took over', 'taking over',
+  'run out', 'runs out', 'ran out', 'running out',
+  'run into', 'runs into', 'ran into', 'running into',
+  'run away', 'runs away', 'ran away', 'running away',
+  'work out', 'works out', 'worked out', 'working out',
+  'make sure', 'makes sure', 'made sure', 'making sure',
+  'make up', 'makes up', 'made up', 'making up',
+  'make sense', 'makes sense', 'made sense',
+  'break down', 'breaks down', 'broke down', 'breaking down',
+  'show up', 'shows up', 'showed up', 'showing up',
+  'end up', 'ends up', 'ended up', 'ending up',
+  'catch up', 'catches up', 'caught up', 'catching up',
+  'set up', 'sets up', 'set up', 'setting up',
+  'hurry up', 'hurries up', 'hurried up',
+  'sign up', 'signs up', 'signed up', 'signing up',
+  'sign in', 'signs in', 'signed in', 'signing in',
+  'log in', 'logs in', 'logged in', 'logging in',
+  'log out', 'logs out', 'logged out', 'logging out',
+  'pay for', 'pays for', 'paid for', 'paying for',
+  'wait for', 'waits for', 'waited for', 'waiting for',
+  'belong to', 'belongs to', 'belonged to',
+  'burst out', 'bursts out', 'bursting out',
+  // Common everyday collocations & idioms
+  'want to', 'going to', 'have to', 'has to', 'had to',
+  'need to', 'used to', 'able to', 'supposed to', 'trying to', 'about to',
+  'of course', 'at least', 'right now', 'kind of', 'sort of', 'a lot',
+  'no worries', 'for sure', 'in fact', 'on time', 'in time', 'at all',
+  'each other', 'so far', 'by mistake', 'at first', 'no way',
+  'excuse me', 'thank you', 'sounds good', 'good luck', 'too much',
+  'too many', 'how about', 'what about', 'over there', 'right here',
+  'not yet', 'just now', 'as well',
+]);
+
+function normalizeSpeakToken(raw: string): string {
+  return raw.toLowerCase().replace(/’/g, "'");
+}
+
+/**
+ * Splits a plain English segment into clickable words and natural 2-3 word phrases/phrasal verbs
+ * while preserving exact whitespace and punctuation for lossless rendering.
+ */
+export function splitPlainIntoSpeakableParts(
+  plainText: string
+): PlainSpeakablePart[] {
+  if (!plainText) return [];
+
+  const rawTokens: Array<
+    | { isWord: true; text: string; norm: string; hasLetters: boolean }
+    | { isWord: false; text: string; isSpace: boolean }
+  > = [];
+
+  const regex = /[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(plainText)) !== null) {
+    if (match.index > cursor) {
+      const sep = plainText.slice(cursor, match.index);
+      rawTokens.push({ isWord: false, text: sep, isSpace: /^[ \t]+$/.test(sep) });
+    }
+    const word = match[0];
+    rawTokens.push({
+      isWord: true,
+      text: word,
+      norm: normalizeSpeakToken(word),
+      hasLetters: /[A-Za-z]/.test(word),
+    });
+    cursor = match.index + word.length;
+  }
+  if (cursor < plainText.length) {
+    const tail = plainText.slice(cursor);
+    rawTokens.push({ isWord: false, text: tail, isSpace: /^[ \t]+$/.test(tail) });
+  }
+
+  const result: PlainSpeakablePart[] = [];
+  let i = 0;
+  while (i < rawTokens.length) {
+    const cur = rawTokens[i];
+    if (!cur.isWord || !cur.hasLetters) {
+      result.push({ kind: 'separator', text: cur.text });
+      i += 1;
+      continue;
+    }
+
+    // Try natural 3-word phrase: word + space + word + space + word
+    const sp1 = rawTokens[i + 1];
+    const w2 = rawTokens[i + 2];
+    const sp2 = rawTokens[i + 3];
+    const w3 = rawTokens[i + 4];
+    if (
+      sp1 && !sp1.isWord && sp1.isSpace &&
+      w2 && w2.isWord && w2.hasLetters &&
+      sp2 && !sp2.isWord && sp2.isSpace &&
+      w3 && w3.isWord && w3.hasLetters
+    ) {
+      const tri = `${cur.norm} ${w2.norm} ${w3.norm}`;
+      if (NATURAL_THREE_WORD_PHRASES.has(tri)) {
+        const text = `${cur.text}${sp1.text}${w2.text}${sp2.text}${w3.text}`;
+        result.push({
+          kind: 'chunk',
+          text,
+          speakText: `${cur.text} ${w2.text} ${w3.text}`,
+          isMultiWord: true,
+        });
+        i += 5;
+        continue;
+      }
+    }
+
+    // Try natural 2-word phrase: word + space + word
+    if (sp1 && !sp1.isWord && sp1.isSpace && w2 && w2.isWord && w2.hasLetters) {
+      const bi = `${cur.norm} ${w2.norm}`;
+      if (NATURAL_TWO_WORD_PHRASES.has(bi)) {
+        const text = `${cur.text}${sp1.text}${w2.text}`;
+        result.push({
+          kind: 'chunk',
+          text,
+          speakText: `${cur.text} ${w2.text}`,
+          isMultiWord: true,
+        });
+        i += 3;
+        continue;
+      }
+    }
+
+    result.push({
+      kind: 'chunk',
+      text: cur.text,
+      speakText: cur.text,
+      isMultiWord: false,
+    });
+    i += 1;
+  }
+
+  return result;
+}
+
 function tokenizeWords(input: string): string[] {
   return input
     .trim()

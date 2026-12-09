@@ -21,6 +21,7 @@ export interface SaveSessionSummaryInput {
   summaryText: string;
   understoodWell?: string | null;
   pendingTopics?: string | null;
+  actionableJson?: string | null;
   turnsCount: number;
   durationSeconds: number;
   createdAt?: string;
@@ -125,14 +126,15 @@ export async function saveSessionSummary(
   const res = await db.runAsync(
     `INSERT INTO session_summaries (
       unit_id, cefr_level, summary_text, understood_well, pending_topics,
-      turns_count, duration_seconds, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      actionable_json, turns_count, duration_seconds, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       input.unitId,
       input.cefrLevel,
       input.summaryText.trim(),
       input.understoodWell ?? null,
       input.pendingTopics ?? null,
+      input.actionableJson ?? null,
       Math.max(0, input.turnsCount),
       Math.max(0, input.durationSeconds),
       createdAt,
